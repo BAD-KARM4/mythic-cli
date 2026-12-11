@@ -3,8 +3,9 @@
 Консольный инструмент работы с экземпляром Mythic проекта через панель: сборка нагрузок, слушатели,
 маяки и задачи, собранное с узлов, учётные данные, операция, операторы, отчёты, метки, триггеры.
 
-Один файл на стандартной библиотеке Python — без зависимостей. Экземпляр Mythic у каждого проекта
-свой: платформа поднимает его, когда задаче агента нужен Mythic, и кладёт агенту в под файл `/etc/mythicctl/credentials`
+Один файл на стандартной библиотеке Python — без зависимостей. В этом же репозитории лежат
+исходники пакета `avmythic` с командой `mythicctl` (`avmythic/`) и архив его зависимостей
+(`packages/`). Экземпляр Mythic у каждого проекта свой: платформа поднимает его, когда задаче агента нужен Mythic, и кладёт агенту в под файл `/etc/mythicctl/credentials`
 (адрес панели, учётную запись, узел и порты слушателей). Инструмент читает этот файл сам, в командах
 передавать ничего не нужно. Приоритет: флаг > переменная окружения > файл.
 
@@ -112,20 +113,35 @@ python3 -m unittest test_mythic_cli          # без панели: чистые
 
 ## Добавление в образ
 
-Инструмент кладётся в образ одним файлом с закреплённым коммитом и проверкой SHA-256. Образ — на базе
-Debian: BusyBox `timeout` в Alpine не понимает ключи, которыми сервер инструментов оборачивает команды.
-Файл скачивается из репозитория без учётных данных:
+В образ ставятся `mythic-cli` и `mythicctl` — пакет `avmythic` из этого же репозитория вместе с
+зависимостями. Всё берётся с GitHub одним снимком на закреплённом коммите; туда же входит архив
+зависимостей `packages/avmythic-deps-cp314-x86_64.tar.gz` (18 публичных колёс под CPython 3.14 и
+glibc, поэтому база образа — `python:3.14-slim`). К PyPI обращений нет: `pip` ставит только из
+локального архива, а сам пакет кладётся исходниками — пересобирать колесо при правках не нужно.
 
-```
-curl -fsSL -o mythic-cli \
-  "https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/<коммит>/mythic-cli"
-echo "<sha256 файла>  mythic-cli" | sha256sum -c -
-install -m 0755 mythic-cli /usr/local/bin/mythic-cli
+```dockerfile
+ARG TOOLS_COMMIT=<коммит>
+RUN set -eux; \
+    base="https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/${TOOLS_COMMIT}"; \
+    python -m venv /opt/venvs/avmythic; \
+    mkdir /tmp/wheelhouse; \
+    curl -fsSL "$base/packages/avmythic-deps-cp314-x86_64.tar.gz" | tar -xzf - -C /tmp/wheelhouse; \
+    /opt/venvs/avmythic/bin/pip install --no-cache-dir --no-index --find-links /tmp/wheelhouse /tmp/wheelhouse/*.whl; \
+    site="$(/opt/venvs/avmythic/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
+    mkdir "$site/avmythic"; \
+    for module in __init__ cli client errors schema server state toolcli; do \
+        curl -fsSL -o "$site/avmythic/$module.py" "$base/avmythic/avmythic/$module.py"; \
+    done; \
+    printf '#!/bin/sh\nexec /opt/venvs/avmythic/bin/python -m avmythic.toolcli "$@"\n' > /usr/local/bin/mythicctl; \
+    curl -fsSL -o /usr/local/bin/mythic-cli "$base/mythic-cli"; \
+    chmod 0755 /usr/local/bin/mythicctl /usr/local/bin/mythic-cli; \
+    rm -rf /tmp/wheelhouse; \
+    mythicctl --help >/dev/null && mythic-cli --help >/dev/null
 ```
 
 ## Связь с mythicctl
 
-`mythicctl` — отдельный инструмент из пакета avmythic: работа с маяками (shell, загрузка и чтение
-файлов, mimikatz, смена интервала, снятие маяка) с фоновым ожиданием долгих задач. `mythic-cli`
+`mythicctl` — команда пакета `avmythic` (исходники в этом репозитории): работа с маяками (shell,
+загрузка и чтение файлов, mimikatz, смена интервала, снятие маяка) с фоновым ожиданием долгих задач. `mythic-cli`
 закрывает остальное (нагрузки, слушатели, собранное, управление) и умеет сам выдавать команды маякам
 через `task`, `shell`, `upload`, `download`.
