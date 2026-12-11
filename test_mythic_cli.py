@@ -1,0 +1,414 @@
+"""Проверки mythic-cli без панели: чистые функции и клиент против местного сервера-заглушки.
+
+Запуск: python3 -m unittest test_mythic_cli
+"""
+
+from __future__ import annotations
+
+import base64
+import http.server
+import importlib.util
+import json
+import pathlib
+import tempfile
+import threading
+import types
+import unittest
+
+SOURCE = pathlib.Path(__file__).with_name("mythic-cli")
+
+
+def load() -> types.ModuleType:
+    spec = importlib.util.spec_from_loader("mythic_cli", loader=None)
+    module = importlib.util.module_from_spec(spec)
+    exec(compile(SOURCE.read_text(), str(SOURCE), "exec"), module.__dict__)
+    return module
+
+
+cli = load()
+
+
+class _Stub(http.server.BaseHTTPRequestHandler):
+    """Панель-заглушка: запоминает запросы, отвечает как настоящая панель."""
+
+    seen: list[tuple[str, str, dict, bytes]] = []
+
+    def log_message(self, *_: object) -> None:
+        return
+
+    def _reply(self, status: int, body: bytes, content_type: str = "application/json") -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self) -> None:  # noqa: N802
+        body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        _Stub.seen.append(("POST", self.path, dict(self.headers), body))
+        if self.path == "/auth":
+            account = json.loads(body)
+            if account["password"] == "secret":
+                self._reply(
+                    200,
+                    json.dumps(
+                        {
+                            "access_token": "h."
+                            + base64.urlsafe_b64encode(b'{"exp":9999999999}').decode().rstrip("=")
+                            + ".s"
+                        }
+                    ).encode(),
+                )
+            else:
+                self._reply(401, b'{"error": "unauthorized"}')
+        elif self.path == "/v1/graphql":
+            request = json.loads(body)
+            query = request["query"]
+            if "zero" in query:
+                self._reply(200, b'{"data": {"answer": {"affected_rows": 0}}}')
+            elif "affected" in query:
+                self._reply(200, b'{"data": {"answer": {"affected_rows": 2}}}')
+            elif "consuming_container" in query:
+                services = [
+                    {"name": "logger", "type": "logging", "subscriptions": ["new_callback", "new_file"]},
+                    {"name": "hooks", "type": "webhook", "subscriptions": "[]"},
+                ]
+                self._reply(200, json.dumps({"data": {"consuming_container": services}}).encode())
+            elif "consumingServicesTest" in query:
+                self._reply(200, b'{"data": {"probe": {"status": "success", "error": ""}}}')
+            elif "filemeta" in query:
+                self._reply(200, b'{"data": {"answer": [{"agent_file_id": "binary-uuid"}]}}')
+            elif "previewFile" in query:
+                content = (
+                    b"\x00\xff" if request["variables"]["f"] == "binary-uuid" else "текст файла\n".encode()
+                )
+                answer = {
+                    "status": "success",
+                    "error": "",
+                    "contents": base64.b64encode(content).decode(),
+                    "filename": "a.txt",
+                    "full_remote_path": "/tmp/a.txt",
+                    "host": "PC-1",
+                    "size": "13",
+                }
+                self._reply(200, json.dumps({"data": {"answer": answer}}).encode())
+            elif "broken" in query:
+                self._reply(200, b'{"errors": [{"message": "not a valid graphql query"}]}')
+            elif "failing" in query:
+                self._reply(
+                    200, b'{"data": {"answer": {"status": "error", "error": "Function not implemented"}}}'
+                )
+            elif "empty" in query:
+                self._reply(200, b'{"data": {"answer": []}}')
+            else:
+                self._reply(200, json.dumps({"data": {"answer": [{"status": "success", "id": 7}]}}).encode())
+        elif self.path.startswith("/api/v1.4/task_upload_file_webhook"):
+            self._reply(200, b'{"agent_file_id": "file-uuid", "status": "success"}')
+        else:
+            self._reply(404, b"404 page not found", "text/plain")
+
+    def do_GET(self) -> None:  # noqa: N802
+        _Stub.seen.append(("GET", self.path, dict(self.headers), b""))
+        if self.path == "/direct/download/file-uuid":
+            self._reply(200, b"file-content", "application/octet-stream")
+        elif self.path == "/direct/download/report-uuid":
+            self._reply(200, b'{"activity": []}')
+        else:
+            self._reply(404, b"404 page not found", "text/plain")
+
+
+class PlainTests(unittest.TestCase):
+    def test_base64_text_is_decoded_even_with_line_breaks(self) -> None:
+        packed = base64.b64encode("uid=0(root)\nmythic-cli-beacon\n".encode()).decode()
+        self.assertEqual(cli.plain(packed[:20] + "\n" + packed[20:]), "uid=0(root)\nmythic-cli-beacon\n")
+
+    def test_plain_text_stays_as_is(self) -> None:
+        for value in ("", "done", "Error: creating task", None, 5):
+            self.assertEqual(cli.plain(value), value)
+
+
+class CoerceTests(unittest.TestCase):
+    def test_values_take_the_type_of_the_parameter(self) -> None:
+        self.assertEqual(cli.coerce("0", "Number", "depth"), 0)
+        self.assertEqual(cli.coerce("1.5", "Number", "x"), 1.5)
+        self.assertIs(cli.coerce("true", "Boolean", "flag"), True)
+        self.assertIs(cli.coerce("0", "Boolean", "flag"), False)
+        self.assertEqual(cli.coerce("", "Array", "list"), [])
+        self.assertEqual(cli.coerce('["http","websocket"]', "Array", "list"), ["http", "websocket"])
+        self.assertEqual(cli.coerce("", "Dictionary", "headers"), {})
+        self.assertEqual(cli.coerce('{"a": "b"}', "Dictionary", "headers"), {"a": "b"})
+        self.assertEqual(cli.coerce("/etc", "String", "path"), "/etc")
+        self.assertEqual(cli.coerce(5, "String", "path"), 5)
+
+    def test_wrong_values_name_the_parameter(self) -> None:
+        for kind, value, words in (
+            ("Number", "abc", "число"),
+            ("Boolean", "maybe", "true или false"),
+            ("Dictionary", "[1]", "объект JSON"),
+            ("Dictionary", "x", "JSON"),
+        ):
+            with self.subTest(kind=kind, value=value), self.assertRaisesRegex(cli.ToolError, words):
+                cli.coerce(value, kind, "param")
+
+
+class ChoiceTests(unittest.TestCase):
+    def test_common_names_map_to_the_choices_of_the_parameter(self) -> None:
+        parameter = {"name": "architecture", "choices": ["AMD_x64", "ARM_x64"]}
+        self.assertEqual(cli.choice_value(parameter, "AMD_x64"), "AMD_x64")
+        self.assertEqual(cli.choice_value(parameter, "amd64"), "AMD_x64")
+        self.assertEqual(cli.choice_value(parameter, "arm64"), "ARM_x64")
+        with self.assertRaisesRegex(cli.ToolError, "AMD_x64, ARM_x64"):
+            cli.choice_value(parameter, "mips")
+
+
+class SelectionTests(unittest.TestCase):
+    def test_only_given_conditions_are_declared_and_passed(self) -> None:
+        empty = cli.Selection()
+        query, variables = empty.query("task", "id", 10)
+        self.assertEqual((query, variables), ("{ task(order_by:{id:desc}, limit:10) { id } }", {}))
+
+        one = cli.Selection()
+        one.add("c", "Int", "{callback:{display_id:{_eq:$c}}}", 1)
+        one.add("s", "String", "{status:{_eq:$s}}", None)
+        query, variables = one.query("task", "id", 10)
+        self.assertEqual(variables, {"c": 1})
+        self.assertIn(
+            "query($c:Int){ task(order_by:{id:desc}, limit:10, where:{callback:{display_id:{_eq:$c}}}) { id } }",
+            query,
+        )
+
+        two = cli.Selection()
+        two.add("c", "Int", "{a:{_eq:$c}}", 1)
+        two.add("s", "String", "{b:{_eq:$s}}", "x")
+        query, variables = two.query("task", "id", 10)
+        self.assertEqual(variables, {"c": 1, "s": "x"})
+        self.assertIn("where:{_and:[{a:{_eq:$c}},{b:{_eq:$s}}]}", query)
+
+
+class CredentialsTests(unittest.TestCase):
+    def test_env_file_is_parsed_like_mythicctl_does(self) -> None:
+        values = cli.parse_env_file('# comment\nMYTHIC_HOST=10.0.0.1\nexport MYTHIC_PORT="8443"\nBROKEN\n')
+        self.assertEqual(values, {"MYTHIC_HOST": "10.0.0.1", "MYTHIC_PORT": "8443"})
+
+
+class PanelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _Stub.seen = []
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+        _Stub.protocol_version = "HTTP/1.0"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def panel(self, password: str = "secret") -> object:
+        return cli.Panel(f"http://127.0.0.1:{self.server.server_port}", "alfa-vector-admin", password)
+
+    def test_login_and_graphql(self) -> None:
+        panel = self.panel()
+        self.assertEqual(
+            panel.gql("query($x:Int!){ answer(where:{id:{_eq:$x}}) { status id } }", x=7),
+            {"answer": [{"status": "success", "id": 7}]},
+        )
+        method, path, headers, body = _Stub.seen[-1]
+        self.assertEqual((method, path), ("POST", "/v1/graphql"))
+        self.assertEqual(json.loads(body)["variables"], {"x": 7})
+        self.assertIn("Bearer h.", headers["Authorization"])
+
+    def test_panel_errors_become_tool_errors(self) -> None:
+        panel = self.panel()
+        with self.assertRaisesRegex(cli.ToolError, "вход в панель не удался"):
+            self.panel("wrong").login()
+        with self.assertRaisesRegex(cli.ToolError, "not a valid graphql query"):
+            panel.gql("broken")
+        with self.assertRaisesRegex(cli.ToolError, "Function not implemented"):
+            panel.checked("mutation{ failing { status error } }")
+        with self.assertRaisesRegex(cli.ToolError, "нет объекта"):
+            panel.one("query{ empty { id } }")
+        with self.assertRaisesRegex(cli.ToolError, "недоступна"):
+            cli.Panel("http://127.0.0.1:9", "u", "p").login()
+
+    def test_upload_and_download_use_the_paths_of_the_mythic_library(self) -> None:
+        panel = self.panel()
+        source = pathlib.Path(__file__)
+        self.assertEqual(panel.upload(source), "file-uuid")
+        method, path, headers, body = _Stub.seen[-1]
+        self.assertEqual((method, path.split("?")[0]), ("POST", "/api/v1.4/task_upload_file_webhook"))
+        self.assertTrue(headers["Content-Type"].startswith("multipart/form-data; boundary="))
+        self.assertIn(b'name="file"; filename="test_mythic_cli.py"', body)
+        self.assertEqual(panel.download("file-uuid"), b"file-content")
+        with self.assertRaisesRegex(cli.ToolError, "загрузка файла не удалась"):
+            panel.download("missing")
+        with self.assertRaisesRegex(cli.ToolError, "файл не найден"):
+            panel.upload("/nonexistent/file")
+        # отчёт панель отдаёт JSON — это тоже файл, он сохраняется как пришёл
+        self.assertEqual(panel.download("report-uuid"), b'{"activity": []}')
+
+    def test_affected_rows(self) -> None:
+        panel = self.panel()
+        self.assertEqual(panel.affected("mutation{ affected { affected_rows } }"), 2)
+        with self.assertRaisesRegex(cli.ToolError, "нет объекта"):
+            panel.affected("mutation{ zero { affected_rows } }")
+
+    def test_preview_decodes_text_and_names_binary(self) -> None:
+        panel = self.panel()
+        text = cli.cmd_file_preview(panel, types.SimpleNamespace(ref="file-uuid"))
+        self.assertEqual(
+            (text["contents"], text.get("binary"), text["filename"], text["host"]),
+            ("текст файла\n", None, "a.txt", "PC-1"),
+        )
+        # по номеру файла инструмент сам находит его agent_file_id
+        binary = cli.cmd_file_preview(panel, types.SimpleNamespace(ref="7"))
+        self.assertEqual((binary["contents"], binary["binary"]), ("", True))
+
+
+class ServiceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        _Stub.seen = []
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), _Stub)
+        cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
+        cls.thread.start()
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def test_a_service_must_run_and_be_subscribed(self) -> None:
+        original = cli.current_operation
+        cli.current_operation = lambda panel: {"id": 1}
+        try:
+            panel = cli.Panel(f"http://127.0.0.1:{self.server.server_port}", "u", "secret")
+            names = [service["name"] for service in cli.subscribed_services(panel, "log", "new_callback")]
+            self.assertEqual(names, ["logger"])
+            self.assertEqual(cli.subscribed_services(panel, "log", "new_payload"), [])
+            self.assertEqual(cli.subscribed_services(panel, "webhook", "new_callback"), [])
+            with self.assertRaisesRegex(cli.ToolError, "нет работающего сервиса-потребителя"):
+                cli.cmd_service_test(panel, types.SimpleNamespace(kind="log", type="new_payload"))
+            answer = cli.cmd_service_test(panel, types.SimpleNamespace(kind="log", type="new_callback"))
+            self.assertEqual((answer["status"], answer["error"]), ("success", ""))
+        finally:
+            cli.current_operation = original
+
+
+class InputObjectTests(unittest.TestCase):
+    def test_nested_objects_are_written_as_graphql_literals(self) -> None:
+        self.assertEqual(
+            cli.input_object({"host": "A", "extra": {"a": [1, "x"], "b": {"c": True}}, "n": None}),
+            '{host:"A", extra:{a:[1, "x"], b:{c:true}}, n:null}',
+        )
+
+
+class JsonSourceTests(unittest.TestCase):
+    def test_document_comes_from_file_or_string(self) -> None:
+        with tempfile.TemporaryDirectory() as work:
+            path = pathlib.Path(work, "config.json")
+            path.write_text('{"callback_port": "8443"}', encoding="utf-8")
+            self.assertEqual(cli.read_json(path, None, "набор"), {"callback_port": "8443"})
+        self.assertEqual(cli.read_json(None, "[1]", "типы"), [1])
+        for file, text, words in (
+            (None, None, "нужен либо"),
+            ("a", "b", "нужен либо"),
+            (None, "{", "ждёт JSON"),
+            ("/nonexistent/config.json", None, "файл не найден"),
+        ):
+            with self.subTest(file=file, text=text), self.assertRaisesRegex(cli.ToolError, words):
+                cli.read_json(file, text, "набор")
+
+    def test_invite_code_is_taken_from_the_link(self) -> None:
+        self.assertEqual(cli.invite_code("https://panel/new/invite?code=abc123"), "abc123")
+        self.assertEqual(cli.invite_code(""), "")
+
+    def test_settings_patch_is_merged_into_current_ones(self) -> None:
+        current = {"preferences": {}, "server_config": {"name": "mythic", "debug_agent_message": False}}
+        self.assertEqual(
+            cli.merge_settings(current, {"server_config": {"debug_agent_message": True}}),
+            {"preferences": {}, "server_config": {"name": "mythic", "debug_agent_message": True}},
+        )
+        self.assertEqual(current["server_config"]["debug_agent_message"], False)
+
+
+class ArgumentsTests(unittest.TestCase):
+    def test_common_flags_are_accepted_in_any_position(self) -> None:
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            cli.split_globals(["--config", "/tmp/creds", "shell", "1", "uptime", "--timeout", "30"], parser)
+        )
+        self.assertEqual(
+            (args.config, args.timeout, args.group, args.callback, args.command),
+            ("/tmp/creds", 30.0, "shell", 1, "uptime"),
+        )
+        args = parser.parse_args(
+            cli.split_globals(
+                ["task", "create", "1", "ls", "--arg", "path=/etc", "--no-wait", "--timeout", "5"],
+                parser,
+            )
+        )
+        self.assertEqual(
+            (args.group, args.action, args.command, args.arg, args.no_wait, args.timeout),
+            ("task", "create", "ls", ["path=/etc"], True, 5.0),
+        )
+        args = parser.parse_args(["task", "create", "1", "shell", "cat", "/etc/hosts"])
+        self.assertEqual(args.text, ["cat", "/etc/hosts"])
+        self.assertEqual(cli.split_globals(["--no-ssl", "status"], parser), ["--no-ssl", "status"])
+
+    def test_a_flag_of_the_command_itself_stays_with_the_command(self) -> None:
+        """--host, --username, --password, --config есть и у команд: их общий смысл не должен их забирать."""
+        parser = cli.build_parser()
+        args = parser.parse_args(
+            cli.split_globals(
+                ["operator", "add", "--username", "bob", "--password", "pw", "--email", "b@x"], parser
+            )
+        )
+        self.assertEqual(
+            (args.group, args.action, args.name, args.secret, args.email, args.username, args.password),
+            ("operator", "add", "bob", "pw", "b@x", None, None),
+        )
+        args = parser.parse_args(
+            cli.split_globals(
+                ["--host", "10.0.0.1", "payload", "host-add", "--payload", "uuid", "--host", "PC-1"], parser
+            )
+        )
+        self.assertEqual((args.host, args.host_name, args.payload), ("10.0.0.1", "PC-1", "uuid"))
+        args = parser.parse_args(
+            cli.split_globals(
+                ["eventing", "update", "3", "--inactive", "--config", "{}", "--timeout", "5"],
+                parser,
+            )
+        )
+        self.assertEqual(
+            (args.action, args.definition, args.inactive, args.config, args.timeout),
+            ("update", "{}", True, None, 5.0),
+        )
+        args = parser.parse_args(cli.split_globals(["payload", "list", "--host", "10.0.0.1"], parser))
+        self.assertEqual((args.host, args.limit), ("10.0.0.1", 50))
+
+    def test_no_command_reuses_the_name_of_a_common_flag_value(self) -> None:
+        """Значение команды не должно перекрывать подключение к панели."""
+        common = set(cli.GLOBAL_WITH_VALUE.values()) | set(cli.GLOBAL_FLAGS.values())
+        clashing: list[str] = []
+
+        def walk(parser: object, path: str) -> None:
+            for action in getattr(parser, "_actions"):
+                if action.dest in common:
+                    clashing.append(f"{path} --{action.dest}")
+            for name, deeper in cli._subcommands(parser).items():
+                walk(deeper, f"{path} {name}")
+
+        for name, deeper in cli._subcommands(cli.build_parser()).items():
+            walk(deeper, name)
+        self.assertEqual(clashing, [])
+
+    def test_bad_key_value_names_the_item(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, "«broken»"):
+            cli.kv_items(["broken"], "аргумент")
+        self.assertEqual(cli.kv_items(["a=1", "b=x=y"], "аргумент"), {"a": "1", "b": "x=y"})
+
+
+if __name__ == "__main__":
+    unittest.main()

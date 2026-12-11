@@ -1,0 +1,131 @@
+# mythic-cli
+
+Консольный инструмент работы с экземпляром Mythic проекта через панель: сборка нагрузок, слушатели,
+маяки и задачи, собранное с узлов, учётные данные, операция, операторы, отчёты, метки, триггеры.
+
+Один файл на стандартной библиотеке Python — без зависимостей. Экземпляр Mythic у каждого проекта
+свой: платформа поднимает его, когда задаче агента нужен Mythic, и кладёт агенту в под файл `/etc/mythicctl/credentials`
+(адрес панели, учётную запись, узел и порты слушателей). Инструмент читает этот файл сам, в командах
+передавать ничего не нужно. Приоритет: флаг > переменная окружения > файл.
+
+## Использование
+
+```
+mythic-cli payload build --type poseidon --os linux --arch amd64 --output .   # нагрузка на слушатель проекта
+mythic-cli callback list                                                       # кто подключился
+mythic-cli shell 1 "id; hostname"                                              # команда на узле маяка
+mythic-cli upload 1 ./tool /tmp/tool                                           # файл на узел
+mythic-cli download 1 /etc/os-release --output .                               # файл с узла
+mythic-cli task create 1 ls --arg path=/etc --arg depth=0                      # команда с параметрами
+mythic-cli command params poseidon upload                                      # какие у команды параметры
+mythic-cli profile params http                                                 # какие параметры у профиля
+mythic-cli attack add 12 T1059.004                                             # техника MITRE у задачи
+mythic-cli tag add --type "Домен контроллер" --callback 3 --source recon       # метка на маяке
+```
+
+Полный перечень команд — `mythic-cli --help` и `mythic-cli <группа> --help`.
+
+Вывод — JSON-конверт `{"ok", "action", "data", "error"}`, код возврата 0 или 1. Маяки, задачи, файлы
+и артефакты обозначаются теми номерами, что и в панели. `--timeout N` (по умолчанию 120) — сколько
+секунд ждать сборку нагрузки или задачу, `--no-wait` — вернуть номер задачи сразу. Общие флаги
+(`--config`, `--host`, `--port`, `--username`, `--password`, `--no-ssl`, `--timeout`) понимаются в любом
+месте команды; у команды с флагом того же имени (`--host` у `payload host-add`, `--username` у
+`operator add`) флаг остаётся её.
+
+Списки маяков, задач и собранного показывают операцию, открытую учётной записи: `operation list`
+показывает открытую, `operation use <номер>` открывает другую.
+
+## Состав
+
+Сверен с полным перечнем операций панели 3.4 (интроспекция GraphQL: 70 таблиц, 17 запросов,
+179 мутаций); что не вынесено в команды — в разделе «Покрытие операций панели».
+
+| Группа | Команды |
+|---|---|
+| `status` | панель, учётная запись, операция, слушатели, типы нагрузок |
+| `profile` | `list`, `params <профиль>`, `file-list`, `file-read`, `file-write`, `file-remove` — файлы в контейнере профиля, `instance-list`, `instance-add`, `instance-import`, `instance-remove` — наборы параметров, `export <маяк>`, `import` — конфигурация маяка для переноса |
+| `agent-type` | `list`, `info <тип>` |
+| `command` | `list <тип>`, `params <тип> <команда>`, `loaded`, `load <маяк> <команда…>`, `unload <номер>`, `disable-list`, `disable-add`, `disable-remove` |
+| `listener` | `list`, `start <профиль>`, `stop <профиль>` |
+| `payload` | `build` (в том числе `--command` и `--command-group` — какие команды включить в нагрузку), `list`, `show`, `download`, `rebuild`, `remove`, `export`, `extra` — IOC, образец сообщения, проверки, шаги сборки, `host-list`, `host-add`, `host-remove` — где побывала нагрузка, `wrapper-list` |
+| `callback` | `list`, `show`, `graph`, `link`, `unlink`, `remove`, `edit`, `create` — зарегистрировать вручную, `port-list`, `port-start`, `port-stop`, `port-check` — SOCKS и другие порты соединений |
+| `task` | `create`, `list`, `output`, `artifact`, `comment`, `opsec-bypass`, `reissue`, `response-add` — вывод к задаче от имени оператора |
+| `shell`, `upload`, `download` | частые действия одной строкой |
+| `file` | `list`, `download`, `upload`, `preview` — прочитать без записи на диск, `update` — комментарий и имя, `tree` — файловое дерево узлов, `delete` — убрать файлы из панели |
+| `artifact` | `list`, `add`, `resolve <номер>` |
+| `credential` | `list`, `add`, `update`, `remove <номер>` |
+| `keylog` | `list` |
+| `host` | `add`, `remove` — файл на слушателе; отдаёт не каждый профиль, ответ содержит `served` |
+| `token` | `api-list`, `api-create`, `api-remove` — токены API; `list`, `remove` — маркеры доступа узлов |
+| `operation` | `show`, `list`, `create`, `use`, `update` — имя, баннер, канал, вебхук, завершить, удалить, `log-list`, `log-add`, `log-resolve` — журнал операции, `webhook-test` — сообщение вебхуку операции |
+| `operator` | `list`, `add`, `status` — включить, назначить админом, удалить, `password`, `preferences`, `secrets`, `member-list`, `member-add`, `member-remove` |
+| `tagtype` | `list`, `add`, `remove`, `import` |
+| `tag` | `list`, `add`, `remove` — на маяке, задаче, нагрузке, учётных данных, файле, кейлоге, записи файлового дерева, выводе задачи, артефакте или ссылке |
+| `report` | `generate` — html, json, markdown, pdf, plain, `list`, `download` |
+| `attack` | `list`, `task`, `add <задача> <техника>`, `remove <номер привязки>` |
+| `browser` | `container-list`, `script-list`, `script-add` — свой скрипт команды заменяется, `script-update`, `script-remove`, `export` — нужен контейнер особых браузеров |
+| `setting` | `show`, `set` — правка вливается в текущие настройки |
+| `eventing` | `list`, `show`, `run` — вручную или по объектам операции, `keyword`, `instance-list`, `instance-cancel`, `instance-retry`, `instance-run-again`, `step-retry`, `approval-list`, `approval-decide`, `update`, `export`, `verify`, `import` |
+| `service` | `list`, `test-log <событие>`, `test-webhook <событие>` — сервисы-потребители: пробное сообщение уходит только при работающем сервисе, подписанном на событие |
+| `invite` | `list`, `create`, `update` — ссылки-приглашения |
+| `blocklist` | `remove` |
+| `translation` | `list` |
+
+## Покрытие операций панели
+
+В команды вынесены все операции панели, которыми пользуется оператор. Остальное в панели есть,
+но отдельным действием не является:
+
+- чтение строки по ключу (`*_by_pk`) и агрегаты (`*_aggregate`) — те же данные дают списки
+  с фильтрами, количество — длина списка;
+- потоки (`*_stream`) — живые обновления интерфейса, инструмент выполняет одну команду;
+- вспомогательные функции формы ввода команды: `dynamic_query_function`,
+  `dynamicQueryBuildParameterFunction`, `typedarray_parse_function`, `download_bulk`,
+  `getProfileOutput`, `meHook`, `getInviteLinks`;
+- строки таблиц, у которых нет отдельной команды: `payloadcommand` (состав команд нагрузки —
+  `payload show` и `payload build --command`), `browserscriptoperation` (в Mythic 3 не используется),
+  `mythictree` (записи файлового дерева — `file tree`), `keylog`, `operatoroperation`
+  (участники — `operator member-*`), `global_setting` (`setting set`), `operationeventlog`
+  (`operation log-*`).
+
+Запуск и остановка контейнеров типов нагрузок и трансляции панель через GraphQL не отдаёт.
+Операция `createRandom` мёртвая: её GraphQL указывает на обработчик, которого в сервере 3.4 нет,
+и интерфейс его не вызывает.
+
+Известные особенности панели 3.4: `task reissue` (и мутация `reissue_task_handler`) не реализованы —
+панель отвечает `Function not implemented`; проверки сервисов-потребителей (`service test-log`,
+`service test-webhook`) без работающего подписанного сервиса панель ждёт полминуты и отказывает,
+поэтому команда сначала проверяет подписку; `host add` панель принимает, но профиль http файл
+по адресу не отдаёт — ответ содержит `served: false`; задачу с запрещённой командой
+(`command disable-add`) панель не находит, а не блокирует.
+
+## Проверка
+
+```
+python3 -m unittest test_mythic_cli          # без панели: чистые функции и клиент против заглушки
+./smoke.sh /etc/mythicctl/credentials        # живьём против экземпляра: путь атаки от сборки до задач
+./smoke.sh /etc/mythicctl/credentials 1      # то же с живым маяком: команды, порты, дерево, метки
+```
+
+Сценарий создаёт и убирает за собой тип метки, набор параметров профиля и отчёт; операторов,
+токены и операции не трогает.
+
+## Добавление в образ
+
+Инструмент кладётся в образ одним файлом с закреплённым коммитом и проверкой SHA-256. Образ — на базе
+Debian: BusyBox `timeout` в Alpine не понимает ключи, которыми сервер инструментов оборачивает команды.
+Файл скачивается из репозитория без учётных данных:
+
+```
+curl -fsSL -o mythic-cli \
+  "https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/<коммит>/mythic-cli"
+echo "<sha256 файла>  mythic-cli" | sha256sum -c -
+install -m 0755 mythic-cli /usr/local/bin/mythic-cli
+```
+
+## Связь с mythicctl
+
+`mythicctl` — отдельный инструмент из пакета avmythic: работа с маяками (shell, загрузка и чтение
+файлов, mimikatz, смена интервала, снятие маяка) с фоновым ожиданием долгих задач. `mythic-cli`
+закрывает остальное (нагрузки, слушатели, собранное, управление) и умеет сам выдавать команды маякам
+через `task`, `shell`, `upload`, `download`.
