@@ -1,31 +1,29 @@
-# mythic-cli
+# mythic-management
 
-Консольный инструмент работы с экземпляром Mythic проекта через панель: сборка нагрузок, слушатели,
-маяки и задачи, собранное с узлов, учётные данные, операция, операторы, отчёты, метки, триггеры.
+Единственный инструмент работы с экземпляром Mythic проекта: сборка и проверка нагрузок, слушатели,
+маяки и задачи по ним, собранное с узлов, учётные данные, операция, операторы, отчёты, метки, триггеры.
 
-Один файл на стандартной библиотеке Python — без зависимостей. В этом же репозитории лежат
-исходники пакета `avmythic` с командой `mythicctl` (`avmythic/`) и архив его зависимостей
-(`packages/`). Экземпляр Mythic у каждого проекта свой: платформа поднимает его, когда задаче агента нужен Mythic, и кладёт агенту в под файл `/etc/mythicctl/credentials`
+Один файл на стандартной библиотеке Python — без зависимостей. Экземпляр Mythic у каждого проекта свой: платформа поднимает его, когда задаче агента нужен Mythic, и кладёт агенту в под файл `/etc/mythicctl/credentials`
 (адрес панели, учётную запись, узел и порты слушателей). Инструмент читает этот файл сам, в командах
 передавать ничего не нужно. Приоритет: флаг > переменная окружения > файл.
 
 ## Использование
 
 ```
-mythic-cli payload build --type poseidon --os linux --arch amd64 --output .   # нагрузка на слушатель проекта
-mythic-cli payload check d5e45a64-… --timeout 45                               # пробный запуск: вышел ли маяк на связь
-mythic-cli callback list                                                       # кто подключился
-mythic-cli shell 1 "id; hostname"                                              # команда на узле маяка
-mythic-cli upload 1 ./tool /tmp/tool                                           # файл на узел
-mythic-cli download 1 /etc/os-release --output .                               # файл с узла
-mythic-cli task create 1 ls --arg path=/etc --arg depth=0                      # команда с параметрами
-mythic-cli command params poseidon upload                                      # какие у команды параметры
-mythic-cli profile params http                                                 # какие параметры у профиля
-mythic-cli attack add 12 T1059.004                                             # техника MITRE у задачи
-mythic-cli tag add --type "Домен контроллер" --callback 3 --source recon       # метка на маяке
+mythic-management payload build --type poseidon --os linux --arch amd64 --output .   # нагрузка на слушатель проекта
+mythic-management payload check d5e45a64-… --timeout 45                               # пробный запуск: вышел ли маяк на связь
+mythic-management callback list                                                       # кто подключился
+mythic-management shell 1 "id; hostname"                                              # команда на узле маяка
+mythic-management upload 1 ./tool /tmp/tool                                           # файл на узел
+mythic-management download 1 /etc/os-release --output .                               # файл с узла
+mythic-management task create 1 ls --arg path=/etc --arg depth=0                      # команда с параметрами
+mythic-management command params poseidon upload                                      # какие у команды параметры
+mythic-management profile params http                                                 # какие параметры у профиля
+mythic-management attack add 12 T1059.004                                             # техника MITRE у задачи
+mythic-management tag add --type "Домен контроллер" --callback 3 --source recon       # метка на маяке
 ```
 
-Полный перечень команд — `mythic-cli --help` и `mythic-cli <группа> --help`.
+Полный перечень команд — `mythic-management --help` и `mythic-management <группа> --help`.
 
 Вывод — JSON-конверт `{"ok", "action", "data", "error"}`, код возврата 0 или 1. Маяки, задачи, файлы
 и артефакты обозначаются теми номерами, что и в панели. `--timeout N` (по умолчанию 120) — сколько
@@ -34,7 +32,7 @@ mythic-cli tag add --type "Домен контроллер" --callback 3 --sourc
 месте команды; у команды с флагом того же имени (`--host` у `payload host-add`, `--username` у
 `operator add`) флаг остаётся её.
 
-`payload build` сам подставляет адрес и порт обратного вызова по выбранному слушателю
+`mythic-management payload build` сам подставляет адрес и порт обратного вызова по выбранному слушателю
 (`ws://<узел>` у websocket, `http://<узел>` у http): без схемы в адресе нагрузка собирается, но на
 связь не выходит — молча перебирает подключение. Адрес без схемы в `--c2 callback_host` дописывается
 схемой профиля, порт, не совпадающий со слушателем, — ошибка. `payload check <uuid>` запускает
@@ -112,7 +110,7 @@ mythic-cli tag add --type "Домен контроллер" --callback 3 --sourc
 ## Проверка
 
 ```
-python3 -m unittest test_mythic_cli          # без панели: чистые функции и клиент против заглушки
+python3 -m unittest test_mythic_management    # без панели: чистые функции и клиент против заглушки
 ./smoke.sh /etc/mythicctl/credentials        # живьём против экземпляра: путь атаки от сборки до задач
 ./smoke.sh /etc/mythicctl/credentials 1      # то же с живым маяком: команды, порты, дерево, метки
 ```
@@ -122,35 +120,21 @@ python3 -m unittest test_mythic_cli          # без панели: чистые
 
 ## Добавление в образ
 
-В образ ставятся `mythic-cli` и `mythicctl` — пакет `avmythic` из этого же репозитория вместе с
-зависимостями. Всё берётся с GitHub одним снимком на закреплённом коммите; туда же входит архив
-зависимостей `packages/avmythic-deps-cp314-x86_64.tar.gz` (18 публичных колёс под CPython 3.14 и
-glibc, поэтому база образа — `python:3.14-slim`). К PyPI обращений нет: `pip` ставит только из
-локального архива, а сам пакет кладётся исходниками — пересобирать колесо при правках не нужно.
+В образ ставится один файл — с GitHub, по закреплённому коммиту (raw по коммиту неизменяем, это и есть
+гарантия целостности текстового исходника). Нужен только `python3` (проверено на 3.11, 3.13 и 3.14) и `curl`; к PyPI
+обращений нет, venv и зависимостей нет.
 
 ```dockerfile
 ARG TOOLS_COMMIT=<коммит>
-RUN set -eux; \
-    base="https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/${TOOLS_COMMIT}"; \
-    python -m venv /opt/venvs/avmythic; \
-    mkdir /tmp/wheelhouse; \
-    curl -fsSL "$base/packages/avmythic-deps-cp314-x86_64.tar.gz" | tar -xzf - -C /tmp/wheelhouse; \
-    /opt/venvs/avmythic/bin/pip install --no-cache-dir --no-index --find-links /tmp/wheelhouse /tmp/wheelhouse/*.whl; \
-    site="$(/opt/venvs/avmythic/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
-    mkdir "$site/avmythic"; \
-    for module in __init__ cli client errors schema server state toolcli; do \
-        curl -fsSL -o "$site/avmythic/$module.py" "$base/avmythic/avmythic/$module.py"; \
-    done; \
-    printf '#!/bin/sh\nexec /opt/venvs/avmythic/bin/python -m avmythic.toolcli "$@"\n' > /usr/local/bin/mythicctl; \
-    curl -fsSL -o /usr/local/bin/mythic-cli "$base/mythic-cli"; \
-    chmod 0755 /usr/local/bin/mythicctl /usr/local/bin/mythic-cli; \
-    rm -rf /tmp/wheelhouse; \
-    mythicctl --help >/dev/null && mythic-cli --help >/dev/null
+RUN curl -fsSL -o /usr/local/bin/mythic-management \
+        "https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/${TOOLS_COMMIT}/mythic-management" \
+    && chmod 0755 /usr/local/bin/mythic-management \
+    && mythic-management --help >/dev/null
 ```
 
-## Связь с mythicctl
+## О пакете avmythic
 
-`mythicctl` — команда пакета `avmythic` (исходники в этом репозитории): работа с маяками (shell,
-загрузка и чтение файлов, mimikatz, смена интервала, снятие маяка) с фоновым ожиданием долгих задач. `mythic-cli`
-закрывает остальное (нагрузки, слушатели, собранное, управление) и умеет сам выдавать команды маякам
-через `task`, `shell`, `upload`, `download`.
+В репозитории остаётся пакет `avmythic` с командой `mythicctl` (`avmythic/`, архив зависимостей
+`packages/`). В образы он больше не ставится: работа с маяком — те же группы команд `callback`,
+`task`, `shell`, `upload`, `download`, а долгая задача выдаётся с `--no-wait` и забирается позже
+командой `task output <номер>`.

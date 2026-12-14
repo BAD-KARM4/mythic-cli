@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""mythic-cli — работа с экземпляром Mythic проекта через панель.
+"""mythic-management — работа с экземпляром Mythic проекта через панель.
 
 Экземпляр у каждого проекта свой. Адрес панели и учётную запись инструмент читает из файла
 /etc/mythicctl/credentials (приоритет: флаг > переменная окружения > файл), в командах их
@@ -7,50 +7,50 @@
 Маяки, задачи, файлы и артефакты обозначаются теми же номерами, что в панели. Списки показывают
 операцию, открытую учётной записи (operation list, operation use).
 
-  mythic-cli status                                     панель, учётная запись, операция, слушатели
-  mythic-cli profile list | params <профиль>            C2-профили и их параметры
-  mythic-cli profile file-list | file-read | file-write | file-remove        файлы в контейнере профиля
-  mythic-cli profile instance-list | instance-add | instance-import | instance-remove   наборы параметров
-  mythic-cli profile export <маяк> | import             конфигурация маяка для переноса
-  mythic-cli agent-type list | info <тип>               типы нагрузок: ОС, параметры сборки
-  mythic-cli command list <тип> | params <тип> <команда>
-  mythic-cli command loaded | load <маяк> <команда…> | unload <номер>
-  mythic-cli command disable-list | disable-add | disable-remove
-  mythic-cli listener list | start <профиль> | stop <профиль>
-  mythic-cli payload build --type <тип> [--os …] [--listener <порт>] [--command …] [--build K=V …] [--c2 K=V …]
-                           адрес и порт обратного вызова подставляет инструмент по слушателю
-  mythic-cli payload list | show | download | rebuild | remove | export | extra
-  mythic-cli payload check <uuid> [--timeout N]            пробный запуск: регистрируется ли маяк
-  mythic-cli payload host-list | host-add | host-remove  где побывала нагрузка
-  mythic-cli payload wrapper-list                       типы-обёртки
-  mythic-cli callback list | show | graph | link | unlink | remove | edit | create
-  mythic-cli callback port-list | port-start | port-stop | port-check
-  mythic-cli task create <маяк> <команда> [текст…] [--arg K=V …] [--file <файл> …]
-  mythic-cli task list | output | artifact | comment | opsec-bypass | reissue | response-add
-  mythic-cli shell <маяк> "<команда>"
-  mythic-cli upload <маяк> <локальный файл> <путь на узле>
-  mythic-cli download <маяк> "<путь на узле>" [--output <куда>]
-  mythic-cli file list | download | upload | preview | update | tree | delete
-  mythic-cli artifact list | add | resolve <номер>
-  mythic-cli credential list | add | update | remove <номер>
-  mythic-cli keylog list
-  mythic-cli host add | remove                        файл на слушателе: узел скачивает сам
-  mythic-cli token api-list | api-create | api-remove  токены API
-  mythic-cli token list | remove                       маркеры доступа узлов
-  mythic-cli operation show | list | create | use | update | log-list | log-add | log-resolve | webhook-test
-  mythic-cli operator list | add | status | password | preferences | secrets | member-list | member-add | member-remove
-  mythic-cli tagtype list | add | remove | import      типы меток
-  mythic-cli tag list | add | remove                   метки
-  mythic-cli report generate | list | download         отчёты операции
-  mythic-cli attack list | task | add | remove         MITRE ATT&CK
-  mythic-cli browser container-list | script-list | script-add | script-update | script-remove | export
-  mythic-cli setting show | set                        настройки панели
-  mythic-cli eventing list | show | run | keyword | instance-list | instance-cancel | instance-retry
+  mythic-management status                                     панель, учётная запись, операция, слушатели
+  mythic-management profile list | params <профиль>            C2-профили и их параметры
+  mythic-management profile file-list | file-read | file-write | file-remove        файлы в контейнере профиля
+  mythic-management profile instance-list | instance-add | instance-import | instance-remove   наборы параметров
+  mythic-management profile export <маяк> | import             конфигурация маяка для переноса
+  mythic-management agent-type list | info <тип>               типы нагрузок: ОС, параметры сборки
+  mythic-management command list <тип> | params <тип> <команда>
+  mythic-management command loaded | load <маяк> <команда…> | unload <номер>
+  mythic-management command disable-list | disable-add | disable-remove
+  mythic-management listener list | start <профиль> | stop <профиль>
+  mythic-management payload build --type <тип> [--os …] [--listener <порт>] [--command …] [--build K=V …] [--c2 K=V …]
+                                 адрес и порт обратного вызова подставляет инструмент по слушателю
+  mythic-management payload list | show | download | rebuild | remove | export | extra
+  mythic-management payload check <uuid> [--timeout N]            пробный запуск: регистрируется ли маяк
+  mythic-management payload host-list | host-add | host-remove  где побывала нагрузка
+  mythic-management payload wrapper-list                       типы-обёртки
+  mythic-management callback list | show | graph | link | unlink | remove | edit | create
+  mythic-management callback port-list | port-start | port-stop | port-check
+  mythic-management task create <маяк> <команда> [текст…] [--arg K=V …] [--file <файл> …]
+  mythic-management task list | output | artifact | comment | opsec-bypass | reissue | response-add
+  mythic-management shell <маяк> "<команда>"
+  mythic-management upload <маяк> <локальный файл> <путь на узле>
+  mythic-management download <маяк> "<путь на узле>" [--output <куда>]
+  mythic-management file list | download | upload | preview | update | tree | delete
+  mythic-management artifact list | add | resolve <номер>
+  mythic-management credential list | add | update | remove <номер>
+  mythic-management keylog list
+  mythic-management host add | remove                        файл на слушателе: узел скачивает сам
+  mythic-management token api-list | api-create | api-remove  токены API
+  mythic-management token list | remove                       маркеры доступа узлов
+  mythic-management operation show | list | create | use | update | log-list | log-add | log-resolve | webhook-test
+  mythic-management operator list | add | status | password | preferences | secrets | member-list | member-add | member-remove
+  mythic-management tagtype list | add | remove | import      типы меток
+  mythic-management tag list | add | remove                   метки
+  mythic-management report generate | list | download         отчёты операции
+  mythic-management attack list | task | add | remove         MITRE ATT&CK
+  mythic-management browser container-list | script-list | script-add | script-update | script-remove | export
+  mythic-management setting show | set                        настройки панели
+  mythic-management eventing list | show | run | keyword | instance-list | instance-cancel | instance-retry
                   | instance-run-again | step-retry | approval-list | approval-decide | update | export | verify | import
-  mythic-cli service list | test-log | test-webhook    сервисы-потребители
-  mythic-cli invite list | create | update             ссылки-приглашения
-  mythic-cli blocklist remove
-  mythic-cli translation list                           контейнеры трансляции
+  mythic-management service list | test-log | test-webhook    сервисы-потребители
+  mythic-management invite list | create | update             ссылки-приглашения
+  mythic-management blocklist remove
+  mythic-management translation list                           контейнеры трансляции
 """
 
 from __future__ import annotations
@@ -698,7 +698,7 @@ def cmd_payload_build(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
         )
     c2 = {name: coerce(value, c2_parameters[name]["parameter_type"], name) for name, value in c2.items()}
     definition = {
-        "description": args.description or f"mythic-cli {args.type} {selected}",
+        "description": args.description or f"mythic-management {args.type} {selected}",
         "payload_type": args.type,
         "selected_os": selected,
         "filename": args.filename or f"{args.type}_{selected.lower()}",
@@ -814,7 +814,7 @@ DELETE_CALLBACK = (
 
 
 def die_with_parent() -> None:
-    """В потомке: свой сеанс и гибель вместе с mythic-cli.
+    """В потомке: свой сеанс и гибель вместе с mythic-management.
 
     Прерванная проверка (таймаут вызова, убитый инструмент) не оставит нагрузку жить
     в контейнере и регистрироваться на слушателе.
@@ -888,7 +888,7 @@ def cmd_payload_check(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
         )
 
     before = {item["display_id"] for item in panel.gql(ACTIVE_CALLBACK_IDS)["callback"]}
-    workdir = tempfile.mkdtemp(prefix="mythic-cli-check-")
+    workdir = tempfile.mkdtemp(prefix="mythic-management-check-")
     process = None
     found = None
     started = time.time()
@@ -1676,7 +1676,7 @@ def cmd_operation_log_add(panel: Panel, args: argparse.Namespace) -> dict[str, A
         {
             "message": ("String!", args.message),
             "level": ("String!", args.level or "info"),
-            "source": ("String!", args.source or "mythic-cli"),
+            "source": ("String!", args.source or "mythic-management"),
             "warning": ("Boolean!", args.warning),
         },
     )
@@ -2839,7 +2839,7 @@ def parse_env_file(text: str) -> dict[str, str]:
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        # как у mythicctl: строка «export KEY=VALUE» читается так же, как «KEY=VALUE»
+        # строка «export KEY=VALUE» читается так же, как «KEY=VALUE»
         line = line[len("export ") :].strip() if line.startswith("export ") else line
         key, separator, value = line.partition("=")
         if separator and key.strip():
@@ -2891,7 +2891,7 @@ def connect(args: argparse.Namespace) -> Panel:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="mythic-cli",
+        prog="mythic-management",
         description="Работа с экземпляром Mythic проекта через панель.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,

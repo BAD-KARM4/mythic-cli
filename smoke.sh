@@ -1,5 +1,5 @@
 #!/bin/bash
-# Живая проверка mythic-cli против экземпляра Mythic: путь атаки от сборки нагрузки до задач маяку
+# Живая проверка mythic-management против экземпляра Mythic: путь атаки от сборки нагрузки до задач маяку
 # и операции управления (операция, метки, отчёт, сведения о нагрузке).
 #
 #   smoke.sh <файл учётных данных> [номер живого маяка]
@@ -11,11 +11,11 @@ set -uo pipefail
 creds="$1"
 callback="${2:-}"
 here="$(cd "$(dirname "$0")" && pwd)"
-cli="$here/mythic-cli"
+cli="$here/mythic-management"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 pass=0; fail=0
-mark="mythic-cli-smoke-$$"
+mark="mythic-management-smoke-$$"
 
 check() {  # check <ожидаемый код> <аргументы…>: печатает одну строку итога
   local expected="$1"; shift
@@ -133,7 +133,7 @@ if [ -n "$callback" ]; then
   check 0 task comment "$task" "$mark"
   check 0 task artifact "$task"
   type_id="$(field 'd["id"]' tagtype add --name "$mark" --color blue)"
-  tag="$(field 'd["id"]' tag add --type "$type_id" --callback "$callback" --source mythic-cli --data smoke="$mark")"
+  tag="$(field 'd["id"]' tag add --type "$type_id" --callback "$callback" --source mythic-management --data smoke="$mark")"
   expect_output "\"$mark\"" tag list --type "$mark"
   check 0 tag remove "$tag"
   check 0 tagtype remove "$type_id"

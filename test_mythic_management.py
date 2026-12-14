@@ -1,6 +1,6 @@
-"""Проверки mythic-cli без панели: чистые функции и клиент против местного сервера-заглушки.
+"""Проверки mythic-management без панели: чистые функции и клиент против местного сервера-заглушки.
 
-Запуск: python3 -m unittest test_mythic_cli
+Запуск: python3 -m unittest test_mythic_management
 """
 
 from __future__ import annotations
@@ -19,11 +19,11 @@ import threading
 import types
 import unittest
 
-SOURCE = pathlib.Path(__file__).with_name("mythic-cli")
+SOURCE = pathlib.Path(__file__).with_name("mythic-management")
 
 
 def load() -> types.ModuleType:
-    spec = importlib.util.spec_from_loader("mythic_cli", loader=None)
+    spec = importlib.util.spec_from_loader("mythic_management", loader=None)
     module = importlib.util.module_from_spec(spec)
     exec(compile(SOURCE.read_text(), str(SOURCE), "exec"), module.__dict__)
     return module
@@ -123,8 +123,8 @@ class _Stub(http.server.BaseHTTPRequestHandler):
 
 class PlainTests(unittest.TestCase):
     def test_base64_text_is_decoded_even_with_line_breaks(self) -> None:
-        packed = base64.b64encode("uid=0(root)\nmythic-cli-beacon\n".encode()).decode()
-        self.assertEqual(cli.plain(packed[:20] + "\n" + packed[20:]), "uid=0(root)\nmythic-cli-beacon\n")
+        packed = base64.b64encode("uid=0(root)\nmythic-management-beacon\n".encode()).decode()
+        self.assertEqual(cli.plain(packed[:20] + "\n" + packed[20:]), "uid=0(root)\nmythic-management-beacon\n")
 
     def test_plain_text_stays_as_is(self) -> None:
         for value in ("", "done", "Error: creating task", None, 5):
@@ -190,7 +190,7 @@ class SelectionTests(unittest.TestCase):
 
 
 class CredentialsTests(unittest.TestCase):
-    def test_env_file_is_parsed_like_mythicctl_does(self) -> None:
+    def test_env_file_is_parsed_like_a_credentials_file(self) -> None:
         values = cli.parse_env_file('# comment\nMYTHIC_HOST=10.0.0.1\nexport MYTHIC_PORT="8443"\nBROKEN\n')
         self.assertEqual(values, {"MYTHIC_HOST": "10.0.0.1", "MYTHIC_PORT": "8443"})
 
@@ -611,7 +611,7 @@ class CheckTests(unittest.TestCase):
 
     def leftovers(self) -> list[str]:
         return [
-            name for name in os.listdir(tempfile.gettempdir()) if name.startswith("mythic-cli-check-")
+            name for name in os.listdir(tempfile.gettempdir()) if name.startswith("mythic-management-check-")
         ]
 
     def test_registered_beacon_is_reported_and_removed(self) -> None:
