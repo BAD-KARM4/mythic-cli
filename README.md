@@ -127,7 +127,7 @@ python3 -m unittest test_mythic_management    # без панели: чисты�
 ```dockerfile
 ARG TOOLS_COMMIT=<коммит>
 RUN curl -fsSL -o /usr/local/bin/mythic-management \
-        "https://raw.githubusercontent.com/BAD-KARM4/mythic-cli/${TOOLS_COMMIT}/mythic-management" \
+        "https://raw.githubusercontent.com/BAD-KARM4/mythic-management/${TOOLS_COMMIT}/mythic-management" \
     && chmod 0755 /usr/local/bin/mythic-management \
     && mythic-management --help >/dev/null
 ```
