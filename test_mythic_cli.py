@@ -9,7 +9,11 @@ import base64
 import http.server
 import importlib.util
 import json
+import os
 import pathlib
+import re
+import socket
+import subprocess
 import tempfile
 import threading
 import types
@@ -408,6 +412,234 @@ class ArgumentsTests(unittest.TestCase):
         with self.assertRaisesRegex(cli.ToolError, "«broken»"):
             cli.kv_items(["broken"], "аргумент")
         self.assertEqual(cli.kv_items(["a=1", "b=x=y"], "аргумент"), {"a": "1", "b": "x=y"})
+
+
+class CallbackHostTests(unittest.TestCase):
+    def test_scheme_of_the_listener_profile_is_added(self) -> None:
+        # «10.0.0.1» без схемы — неисправный адрес: маяк молча не выходит на связь
+        self.assertEqual(cli.callback_host("websocket", "10.0.0.1"), "ws://10.0.0.1")
+        self.assertEqual(cli.callback_host("http", " 10.0.0.1/ "), "http://10.0.0.1")
+
+    def test_scheme_already_there_stays(self) -> None:
+        self.assertEqual(cli.callback_host("websocket", "wss://10.0.0.1"), "wss://10.0.0.1")
+        self.assertEqual(cli.callback_host("http", "HTTPS://10.0.0.1"), "https://10.0.0.1")
+
+    def test_scheme_of_another_profile_is_refused(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, re.escape("ws:// или wss://")):
+            cli.callback_host("websocket", "http://10.0.0.1")
+
+    def test_unknown_profile_keeps_the_address_as_given(self) -> None:
+        self.assertEqual(cli.callback_host("tcp", "10.0.0.1"), "10.0.0.1")
+
+    def test_empty_address_is_refused(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, "callback_host"):
+            cli.callback_host("websocket", " ")
+
+
+class _BuildPanel:
+    """Панель для сборки: слушатель websocket на 20001, тип poseidon; панель принимает нагрузку."""
+
+    host = "10.0.0.9"
+
+    def __init__(self) -> None:
+        self.definitions: list[str] = []
+
+    def listeners(self) -> list[dict[str, object]]:
+        return [
+            {"profile": "websocket", "ports": [20001], "running": True, "container_running": True}
+        ]
+
+    def one(self, query: str, **variables: object) -> dict[str, object]:
+        if "buildparameters" in query:
+            return {
+                "name": "poseidon",
+                "supported_os": ["Linux"],
+                "file_extension": "bin",
+                "buildparameters": [
+                    {
+                        "name": "architecture",
+                        "parameter_type": "String",
+                        "required": True,
+                        "default_value": None,
+                        "choices": ["AMD_x64"],
+                    }
+                ],
+            }
+        return {
+            "uuid": "u-1",
+            "os": "Linux",
+            "build_phase": "success",
+            "build_message": "",
+            "filemetum": None,
+        }
+
+    def gql(self, query: str, **variables: object) -> dict[str, object]:
+        return {
+            "c2profileparameters": [
+                {
+                    "name": "callback_host",
+                    "default_value": "ws://127.0.0.1",
+                    "parameter_type": "String",
+                },
+                {
+                    "name": "callback_port",
+                    "default_value": "8081",
+                    "parameter_type": "String",  # у websocket порт — строковый параметр
+                },
+            ]
+        }
+
+    def checked(self, query: str, **variables: object) -> dict[str, object]:
+        self.definitions.append(str(variables["j"]))
+        return {"status": "success", "uuid": "u-1"}
+
+
+class BuildTests(unittest.TestCase):
+    def build(self, *extra: str) -> tuple[dict[str, object], dict[str, object]]:
+        parser = cli.build_parser()
+        argv = cli.split_globals(
+            [
+                "payload", "build", "--type", "poseidon", "--arch", "amd64",
+                "--listener", "20001", "--no-wait", *extra,
+            ],
+            parser,
+        )
+        panel = _BuildPanel()
+        namespace = parser.parse_args(argv)
+        # адрес узла слушателей приписывает аргументам connect() — из файла учётных данных
+        namespace.callback_host = ""
+        data = cli.cmd_payload_build(panel, namespace)  # type: ignore[arg-type]
+        definition = json.loads(panel.definitions[0])
+        return data, definition["c2_profiles"][0]["c2_profile_parameters"]
+
+    def test_address_without_scheme_gets_the_scheme_of_the_listener(self) -> None:
+        data, parameters = self.build("--c2", "callback_host=10.0.0.9")
+        self.assertEqual(
+            (parameters["callback_host"], parameters["callback_port"]), ("ws://10.0.0.9", "20001")
+        )
+        self.assertEqual(data["notes"], ["callback_host: схема дописана → ws://10.0.0.9"])
+
+    def test_address_comes_from_the_listener_unless_given(self) -> None:
+        data, parameters = self.build()
+        self.assertEqual(
+            (parameters["callback_host"], parameters["callback_port"]), ("ws://10.0.0.9", "20001")
+        )
+        self.assertNotIn("notes", data)
+
+    def test_port_of_another_listener_is_refused(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, re.escape("у профиля «websocket» это 20001")):
+            self.build("--c2", "callback_port=20000")
+
+    def test_scheme_of_another_profile_is_refused(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, "ws:// или wss://"):
+            self.build("--c2", "callback_host=http://10.0.0.9")
+
+
+class _CheckPanel:
+    """Панель для пробного запуска: файл нагрузки — сценарий, маяк появляется с заданного опроса."""
+
+    def __init__(self, port: int, register_on: int | None, os: str = "Linux") -> None:
+        self.port, self.register_on, self.os = port, register_on, os
+        self.polls = 0
+        self.removed: list[int] = []
+
+    def one(self, query: str, **variables: object) -> dict[str, object]:
+        return {
+            "uuid": "u-1",
+            "os": self.os,
+            "build_phase": "success",
+            "deleted": False,
+            "filemetum": {"agent_file_id": "file-1"},
+            "buildparameterinstances": [
+                {"value": "AMD_x64", "buildparameter": {"name": "architecture"}}
+            ],
+            "c2profileparametersinstances": [
+                {"value": "ws://127.0.0.1", "c2profileparameter": {"name": "callback_host"}},
+                {"value": self.port, "c2profileparameter": {"name": "callback_port"}},
+            ],
+        }
+
+    def download(self, file_id: str) -> bytes:
+        return b"#!/bin/sh\nexec sleep 60\n"
+
+    def gql(self, query: str, **variables: object) -> dict[str, object]:
+        if "order_by" not in query:
+            return {"callback": []}
+        self.polls += 1
+        if self.register_on is not None and self.polls >= self.register_on:
+            return {
+                "callback": [
+                    {
+                        "display_id": 5,
+                        "host": "pod",
+                        "user": "root",
+                        "ip": ["172.17.0.2"],
+                        "payload": {"uuid": "u-1"},
+                    }
+                ]
+            }
+        return {"callback": []}
+
+    def checked(self, query: str, **variables: object) -> dict[str, object]:
+        self.removed.append(int(variables["c"]))
+        return {"status": "success"}
+
+
+class CheckTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # слушатель нагрузки — настоящий, но закрытый на подключение сокет рядом
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(1)
+        self.port = self.listener.getsockname()[1]
+        self.stopped: list[subprocess.Popen] = []
+        original = cli.stop_process_group
+
+        def remember(process: subprocess.Popen) -> None:
+            self.stopped.append(process)
+            original(process)
+
+        cli.stop_process_group = remember  # type: ignore[assignment]
+        self.addCleanup(self.listener.close)
+        self.addCleanup(setattr, cli, "stop_process_group", original)
+
+    def check(self, panel: _CheckPanel, *extra: str) -> dict[str, object]:
+        parser = cli.build_parser()
+        argv = cli.split_globals(["payload", "check", "u-1", "--timeout", "4", *extra], parser)
+        namespace = parser.parse_args(argv)
+        return cli.cmd_payload_check(panel, namespace)  # type: ignore[arg-type]
+
+    def leftovers(self) -> list[str]:
+        return [
+            name for name in os.listdir(tempfile.gettempdir()) if name.startswith("mythic-cli-check-")
+        ]
+
+    def test_registered_beacon_is_reported_and_removed(self) -> None:
+        panel = _CheckPanel(self.port, register_on=2)
+        data = self.check(panel)
+        self.assertTrue(data["registered"])
+        self.assertEqual((data["callback"]["display_id"], data["callback"]["user"]), (5, "root"))
+        self.assertEqual(
+            (data["listener"], panel.removed), ({"host": "127.0.0.1", "port": self.port}, [5])
+        )
+        self.assertTrue(all(process.poll() is not None for process in self.stopped))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_silent_payload_is_a_tool_error(self) -> None:
+        panel = _CheckPanel(self.port, register_on=None)
+        with self.assertRaisesRegex(cli.ToolError, "не зарегистрировался"):
+            self.check(panel)
+        self.assertEqual(panel.removed, [])
+        self.assertTrue(all(process.poll() is not None for process in self.stopped))
+        self.assertEqual(self.leftovers(), [])
+
+    def test_payload_for_another_os_or_dead_listener_is_not_started(self) -> None:
+        with self.assertRaisesRegex(cli.ToolError, "под Linux"):
+            self.check(_CheckPanel(self.port, register_on=1, os="Windows"))
+        closed = _CheckPanel(1, register_on=1)
+        with self.assertRaisesRegex(cli.ToolError, "не отвечает из контейнера"):
+            self.check(closed)
+        self.assertEqual(self.stopped, [])
 
 
 if __name__ == "__main__":

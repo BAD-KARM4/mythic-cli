@@ -13,6 +13,7 @@
 
 ```
 mythic-cli payload build --type poseidon --os linux --arch amd64 --output .   # нагрузка на слушатель проекта
+mythic-cli payload check d5e45a64-… --timeout 45                               # пробный запуск: вышел ли маяк на связь
 mythic-cli callback list                                                       # кто подключился
 mythic-cli shell 1 "id; hostname"                                              # команда на узле маяка
 mythic-cli upload 1 ./tool /tmp/tool                                           # файл на узел
@@ -33,6 +34,13 @@ mythic-cli tag add --type "Домен контроллер" --callback 3 --sourc
 месте команды; у команды с флагом того же имени (`--host` у `payload host-add`, `--username` у
 `operator add`) флаг остаётся её.
 
+`payload build` сам подставляет адрес и порт обратного вызова по выбранному слушателю
+(`ws://<узел>` у websocket, `http://<узел>` у http): без схемы в адресе нагрузка собирается, но на
+связь не выходит — молча перебирает подключение. Адрес без схемы в `--c2 callback_host` дописывается
+схемой профиля, порт, не совпадающий со слушателем, — ошибка. `payload check <uuid>` запускает
+собранную нагрузку в контейнере инструмента и отвечает, зарегистрировался ли маяк (ждёт до
+`--timeout`, пробный маяк снимается); нагрузка под другую ОС или архитектуру не запускается.
+
 Списки маяков, задач и собранного показывают операцию, открытую учётной записи: `operation list`
 показывает открытую, `operation use <номер>` открывает другую.
 
@@ -48,7 +56,7 @@ mythic-cli tag add --type "Домен контроллер" --callback 3 --sourc
 | `agent-type` | `list`, `info <тип>` |
 | `command` | `list <тип>`, `params <тип> <команда>`, `loaded`, `load <маяк> <команда…>`, `unload <номер>`, `disable-list`, `disable-add`, `disable-remove` |
 | `listener` | `list`, `start <профиль>`, `stop <профиль>` |
-| `payload` | `build` (в том числе `--command` и `--command-group` — какие команды включить в нагрузку), `list`, `show`, `download`, `rebuild`, `remove`, `export`, `extra` — IOC, образец сообщения, проверки, шаги сборки, `host-list`, `host-add`, `host-remove` — где побывала нагрузка, `wrapper-list` |
+| `payload` | `build` (в том числе `--command` и `--command-group` — какие команды включить в нагрузку), `list`, `show`, `download`, `check` — пробный запуск на связь, `rebuild`, `remove`, `export`, `extra` — IOC, образец сообщения, проверки, шаги сборки, `host-list`, `host-add`, `host-remove` — где побывала нагрузка, `wrapper-list` |
 | `callback` | `list`, `show`, `graph`, `link`, `unlink`, `remove`, `edit`, `create` — зарегистрировать вручную, `port-list`, `port-start`, `port-stop`, `port-check` — SOCKS и другие порты соединений |
 | `task` | `create`, `list`, `output`, `artifact`, `comment`, `opsec-bypass`, `reissue`, `response-add` — вывод к задаче от имени оператора |
 | `shell`, `upload`, `download` | частые действия одной строкой |
@@ -98,7 +106,8 @@ mythic-cli tag add --type "Домен контроллер" --callback 3 --sourc
 `service test-webhook`) без работающего подписанного сервиса панель ждёт полминуты и отказывает,
 поэтому команда сначала проверяет подписку; `host add` панель принимает, но профиль http файл
 по адресу не отдаёт — ответ содержит `served: false`; задачу с запрещённой командой
-(`command disable-add`) панель не находит, а не блокирует.
+(`command disable-add`) панель не находит, а не блокирует; OPSEC-проверка профиля http требует в
+`callback_host` схему (`http://…`) — адрес без схемы она отклоняет словами про порт.
 
 ## Проверка
 

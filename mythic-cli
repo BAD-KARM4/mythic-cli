@@ -18,7 +18,9 @@
   mythic-cli command disable-list | disable-add | disable-remove
   mythic-cli listener list | start <профиль> | stop <профиль>
   mythic-cli payload build --type <тип> [--os …] [--listener <порт>] [--command …] [--build K=V …] [--c2 K=V …]
+                           адрес и порт обратного вызова подставляет инструмент по слушателю
   mythic-cli payload list | show | download | rebuild | remove | export | extra
+  mythic-cli payload check <uuid> [--timeout N]            пробный запуск: регистрируется ли маяк
   mythic-cli payload host-list | host-add | host-remove  где побывала нагрузка
   mythic-cli payload wrapper-list                       типы-обёртки
   mythic-cli callback list | show | graph | link | unlink | remove | edit | create
@@ -55,12 +57,18 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import json
 import os
+import platform
 import re
+import shutil
+import signal
 import socket
 import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -74,6 +82,9 @@ CREDENTIALS_DEFAULTS = ("/etc/mythicctl/credentials", "~/.config/mythicctl/crede
 HTTP_TIMEOUT = 30.0
 POLL_INTERVAL = 2.0
 LISTENER_PROBE_TIMEOUT = 1.5
+CHECK_INTERVAL = 1.0
+# Linux PR_SET_PDEATHSIG: процесс гибнет вместе с родителем
+PR_SET_PDEATHSIG = 1
 # после этих фаз сборки ждать больше нечего
 BUILD_DONE = ("success", "error")
 # частые имена архитектуры и формата — к вариантам, которыми их называют типы нагрузок
@@ -512,6 +523,39 @@ def listener_for(panel: Panel, port: int | None) -> tuple[str, int]:
 
 # ---- нагрузки -------------------------------------------------------------------------------
 
+# схемы адреса обратного вызова по профилю слушателя
+PROFILE_SCHEMES = {"websocket": ("ws", "wss"), "http": ("http", "https")}
+# архитектуры, которые запускаются на этой машине, по именам типов нагрузок
+MACHINE_ARCHITECTURES = {
+    "x86_64": ("amd_x64", "x64", "x86_64", "x86-64"),
+    "aarch64": ("arm_x64", "arm64", "aarch64"),
+}
+
+
+def callback_host(profile: str, host: Any) -> str:
+    """Адрес обратного вызова со схемой профиля.
+
+    Нагрузка подставляет адрес в подключение как есть (Poseidon склеивает
+    «callback_host:callback_port/…»), поэтому «10.0.0.1» без схемы — неисправный адрес:
+    маяк молча перебирает подключение и никогда не выходит на связь. Схему дописываем по
+    профилю слушателя; у профилей вне таблицы адрес остаётся как задан.
+    """
+    text = str(host).strip().rstrip("/")
+    if not text:
+        raise ToolError("не задан адрес обратного вызова (callback_host)")
+    schemes = PROFILE_SCHEMES.get(profile)
+    if schemes is None:
+        return text
+    scheme, separator, rest = text.partition("://")
+    if not separator:
+        return f"{schemes[0]}://{scheme}"
+    if scheme.lower() not in schemes:
+        raise ToolError(
+            f"адрес обратного вызова «{text}» не подходит профилю «{profile}»: нужна схема "
+            + " или ".join(f"{item}://" for item in schemes)
+        )
+    return f"{scheme.lower()}://{rest}"
+
 
 def kv_items(pairs: list[str] | None, what: str) -> dict[str, str]:
     values: dict[str, str] = {}
@@ -643,6 +687,15 @@ def cmd_payload_build(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
             + ", ".join(sorted(c2_parameters))
         )
     c2.update(given)
+    # адрес и порт обратного вызова принадлежат слушателю: схему дописываем, порт сверяем
+    # (у websocket порт — строковый параметр, у http числовой: сравниваем как текст)
+    c2["callback_host"] = callback_host(profile_name, c2["callback_host"])
+    given_port = coerce(c2["callback_port"], c2_parameters["callback_port"]["parameter_type"], "callback_port")
+    if str(given_port) != str(port):
+        raise ToolError(
+            f"порт обратного вызова задаёт слушатель: у профиля «{profile_name}» это {port}; "
+            "в --c2 callback_port его передавать не нужно"
+        )
     c2 = {name: coerce(value, c2_parameters[name]["parameter_type"], name) for name, value in c2.items()}
     definition = {
         "description": args.description or f"mythic-cli {args.type} {selected}",
@@ -697,6 +750,8 @@ def cmd_payload_build(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
         data["saved"] = save_file(
             panel, payload["filemetum"], args.output, definition["filename"] + extension
         )
+    if "callback_host" in given and given["callback_host"].strip() != c2["callback_host"]:
+        data["notes"] = [f"callback_host: схема дописана → {c2['callback_host']}"]
     return data
 
 
@@ -741,6 +796,159 @@ def cmd_payload_download(panel: Panel, args: argparse.Namespace) -> dict[str, An
         "build_phase": payload["build_phase"],
         "file": payload["filemetum"],
         "saved": save_file(panel, payload["filemetum"], args.output),
+    }
+
+
+# активные маяки: номера для снимка «до» и полные строки для поиска новичка
+ACTIVE_CALLBACK_IDS = "{ callback(where:{active:{_eq:true}}) { display_id } }"
+ACTIVE_CALLBACKS = (
+    "{ callback(order_by:{display_id:desc}, limit:200, where:{active:{_eq:true}}) { "
+    + CALLBACK_FIELDS
+    + " } }"
+)
+# пробный маяк уходит из панели вместе со своими задачами
+DELETE_CALLBACK = (
+    "mutation($c:Int!){ deleteTasksAndCallbacks(callbacks:[$c]) { status error"
+    " failed_callbacks failed_tasks } }"
+)
+
+
+def die_with_parent() -> None:
+    """В потомке: свой сеанс и гибель вместе с mythic-cli.
+
+    Прерванная проверка (таймаут вызова, убитый инструмент) не оставит нагрузку жить
+    в контейнере и регистрироваться на слушателе.
+    """
+    parent = os.getppid()
+    os.setsid()
+    try:
+        ctypes.CDLL("libc.so.6", use_errno=True).prctl(PR_SET_PDEATHSIG, signal.SIGKILL)
+    except (OSError, AttributeError):
+        pass
+    if os.getppid() != parent:
+        os._exit(1)
+
+
+def stop_process_group(process: subprocess.Popen) -> None:
+    """Остановить пробную нагрузку всем её сеансом и дождаться конца."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    process.wait(timeout=10)
+
+
+def cmd_payload_check(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
+    """Пробный запуск собранной нагрузки в контейнере инструмента: выходит ли она на связь.
+
+    Нагрузка, которая не регистрируется, выглядит исправной: файл собран, процесс жив.
+    Запуск здесь даёт определённый ответ до выдачи нагрузки host-задаче. Пробный маяк
+    снимается, процесс и файл — тоже.
+    """
+    payload = panel.one(
+        f"query($u:String!){{ payload(where:{{uuid:{{_eq:$u}}}}) {{ {PAYLOAD_DETAIL_FIELDS} }} }}",
+        u=args.uuid,
+    )
+    if payload["build_phase"] != "success" or payload.get("deleted"):
+        raise ToolError(
+            f"нагрузка {args.uuid} не готова к запуску: фаза сборки «{payload['build_phase']}»"
+        )
+    if str(payload["os"]).lower() != "linux":
+        raise ToolError(
+            f"пробный запуск возможен только для нагрузок под Linux, а эта под {payload['os']}"
+        )
+    architecture = next(
+        (
+            str(item["value"])
+            for item in payload.get("buildparameterinstances") or []
+            if item["buildparameter"]["name"] == "architecture"
+        ),
+        "",
+    )
+    machine = platform.machine().lower()
+    if architecture and architecture.lower() not in MACHINE_ARCHITECTURES.get(machine, ()):
+        raise ToolError(
+            f"нагрузка собрана под {architecture}, а контейнер инструмента работает на {machine}"
+        )
+    filemeta = payload.get("filemetum") or {}
+    if not filemeta.get("agent_file_id"):
+        raise ToolError("у нагрузки нет файла: он ещё не собран или уже удалён")
+    parameters = {
+        item["c2profileparameter"]["name"]: item["value"]
+        for item in payload.get("c2profileparametersinstances") or []
+    }
+    host = str(parameters.get("callback_host", "")).partition("://")[2]
+    port = int(parameters.get("callback_port") or 0)
+    if not host or not port:
+        raise ToolError("у нагрузки нет адреса или порта обратного вызова: выходить на связь нечем")
+    if not port_open(host, port):
+        raise ToolError(
+            f"слушатель {host}:{port} не отвечает из контейнера инструмента: "
+            "пробный запуск здесь ничего не покажет"
+        )
+
+    before = {item["display_id"] for item in panel.gql(ACTIVE_CALLBACK_IDS)["callback"]}
+    workdir = tempfile.mkdtemp(prefix="mythic-cli-check-")
+    process = None
+    found = None
+    started = time.time()
+    try:
+        path = os.path.join(workdir, "agent")
+        with open(path, "wb") as sink:
+            sink.write(panel.download(str(filemeta["agent_file_id"])))
+        os.chmod(path, 0o755)
+        process = subprocess.Popen(  # noqa: S603 - нагрузка и есть предмет проверки
+            [path],
+            cwd=workdir,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            preexec_fn=die_with_parent,
+        )
+        while time.time() < started + args.timeout:
+            rows = panel.gql(ACTIVE_CALLBACKS)["callback"]
+            found = next(
+                (
+                    row
+                    for row in rows
+                    if row["display_id"] not in before
+                    and (row.get("payload") or {}).get("uuid") == args.uuid
+                ),
+                None,
+            )
+            if found is not None or process.poll() is not None:
+                break
+            time.sleep(CHECK_INTERVAL)
+        finished = time.time()
+        exited = process.returncode
+    finally:
+        if process is not None:
+            stop_process_group(process)
+        shutil.rmtree(workdir, ignore_errors=True)
+    seconds = round(finished - started, 1)
+
+    if found is None:
+        state = (
+            f"процесс завершился с кодом {exited}" if exited is not None else "процесс работает"
+        )
+        raise ToolError(
+            f"нагрузка {args.uuid} запущена в контейнере инструмента, слушатель {host}:{port} "
+            f"отвечает, но за {seconds} с маяк не зарегистрировался ({state}): нагрузку "
+            "host-задаче не выдавать — адрес обратного вызова должен быть со схемой профиля "
+            "(ws:// или http://), порт — порт слушателя"
+        )
+    removed = True
+    try:
+        panel.checked(DELETE_CALLBACK, c=found["display_id"])
+    except ToolError:
+        removed = False
+    return {
+        "uuid": args.uuid,
+        "listener": {"host": host, "port": port},
+        "registered": True,
+        "seconds": seconds,
+        "callback": {key: found.get(key) for key in ("display_id", "host", "user", "ip")},
+        "callback_removed": removed,
     }
 
 
@@ -2769,6 +2977,8 @@ def build_parser() -> argparse.ArgumentParser:
     tool = leaf(payload, "download", "скачать файл нагрузки", cmd_payload_download)
     tool.add_argument("uuid", help="идентификатор нагрузки")
     tool.add_argument("--output", default=".", help="куда сохранить (по умолчанию текущий каталог)")
+    tool = leaf(payload, "check", "пробный запуск: выходит ли нагрузка на связь", cmd_payload_check)
+    tool.add_argument("uuid", help="идентификатор нагрузки (ждёт регистрации до --timeout)")
     tool = leaf(payload, "rebuild", "пересобрать нагрузку", cmd_payload_rebuild)
     tool.add_argument("uuid", help="идентификатор нагрузки")
     tool = leaf(payload, "remove", "пометить нагрузку удалённой", cmd_payload_remove)
