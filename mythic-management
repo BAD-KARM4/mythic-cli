@@ -2,7 +2,7 @@
 """mythic-management — работа с экземпляром Mythic проекта через панель.
 
 Экземпляр у каждого проекта свой. Адрес панели и учётную запись инструмент читает из файла
-/etc/mythicctl/credentials (приоритет: флаг > переменная окружения > файл), в командах их
+/etc/mythic-management/credentials (приоритет: флаг > переменная окружения > файл), в командах их
 передавать не нужно. Вывод — JSON-конверт {"ok", "action", "data", "error"}, код возврата 0/1.
 Маяки, задачи, файлы и артефакты обозначаются теми же номерами, что в панели. Списки показывают
 операцию, открытую учётной записи (operation list, operation use).
@@ -77,8 +77,8 @@ import uuid
 from collections.abc import Callable
 from typing import Any
 
-CREDENTIALS_ENV = "MYTHICCTL_CONFIG"
-CREDENTIALS_DEFAULTS = ("/etc/mythicctl/credentials", "~/.config/mythicctl/credentials")
+CREDENTIALS_ENV = "MYTHIC_MANAGEMENT_CONFIG"
+CREDENTIALS_DEFAULTS = ("/etc/mythic-management/credentials", "~/.config/mythic-management/credentials")
 HTTP_TIMEOUT = 30.0
 POLL_INTERVAL = 2.0
 LISTENER_PROBE_TIMEOUT = 1.5
@@ -2882,7 +2882,7 @@ def connect(args: argparse.Namespace) -> Panel:
         raise ToolError(
             "не заданы параметры подключения к панели: "
             + ", ".join(missing)
-            + ". Экземпляр Mythic выдаёт проекту платформа; проверьте файл /etc/mythicctl/credentials"
+            + ". Экземпляр Mythic выдаёт проекту платформа; проверьте файл /etc/mythic-management/credentials"
         )
     args.callback_host = stored.get("MYTHIC_CALLBACK_HOST") or ""
     args.listener_ports = stored.get("MYTHIC_LISTENER_PORTS") or ""
@@ -2896,7 +2896,7 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
-    parser.add_argument("--config", help="файл учётных данных (по умолчанию /etc/mythicctl/credentials)")
+    parser.add_argument("--config", help="файл учётных данных (по умолчанию /etc/mythic-management/credentials)")
     parser.add_argument("--host", help="адрес панели")
     parser.add_argument("--port", type=int, help="порт панели")
     parser.add_argument("--username", help="имя пользователя панели")

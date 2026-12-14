@@ -3,7 +3,7 @@
 # и операции управления (операция, метки, отчёт, сведения о нагрузке).
 #
 #   smoke.sh <файл учётных данных> [номер живого маяка]
-# Файл — того же вида, что платформа кладёт в под (/etc/mythicctl/credentials): MYTHIC_HOST, MYTHIC_PORT,
+# Файл — того же вида, что платформа кладёт в под (/etc/mythic-management/credentials): MYTHIC_HOST, MYTHIC_PORT,
 # MYTHIC_USERNAME, MYTHIC_PASSWORD, MYTHIC_CALLBACK_HOST, MYTHIC_LISTENER_PORTS.
 # Сценарий создаёт и убирает за собой тип метки, набор параметров профиля, отчёт, нагрузку и задачу
 # маяку (если задан номер маяка); операторов, токены и операции не трогает.
