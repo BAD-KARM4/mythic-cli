@@ -5,7 +5,9 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
+import hashlib
 import http.server
 import importlib.util
 import json
@@ -18,6 +20,8 @@ import tempfile
 import threading
 import types
 import unittest
+from typing import ClassVar
+from unittest import mock
 
 SOURCE = pathlib.Path(__file__).with_name("mythic-management")
 
@@ -640,6 +644,277 @@ class CheckTests(unittest.TestCase):
         with self.assertRaisesRegex(cli.ToolError, "не отвечает из контейнера"):
             self.check(closed)
         self.assertEqual(self.stopped, [])
+
+
+class _HostPanel:
+    """Панель с профилем http на 20000 и размещённым на нём файлом; мутация размещения меняет config.json."""
+
+    host = "10.0.0.9"
+
+    def __init__(self) -> None:
+        self.placed = {"/upd/x": (20000, "f-1")}
+        self.ports = [20000]
+        self.calls: list[tuple[str, dict[str, object]]] = []
+
+    def profiles(self) -> list[dict[str, object]]:
+        return [{"id": 7, "name": "http"}]
+
+    def profile(self, name: str) -> dict[str, object]:
+        return self.profiles()[0]
+
+    def profile_config(self, name: str) -> dict[str, object]:
+        payloads = {
+            path: file_id
+            for path, (port, file_id) in self.placed.items()
+            if port == 20000
+        }
+        return {"instances": [{"port": 20000, "payloads": payloads}]}
+
+    def profile_ports(self, name: str) -> list[int]:
+        return self.ports
+
+    def upload(self, path: str, *, delete_after_fetch: bool = False) -> str:
+        return "f-new"
+
+    def download(self, file_id: str) -> bytes:
+        return b"binary"
+
+    def gql(self, query: str, **variables: object) -> dict[str, object]:
+        if "tag(" in query:
+            return {
+                "tag": [
+                    {
+                        "data": {
+                            "http; /upd/x": {
+                                "c2_profile": "http",
+                                "host_url": "/upd/x",
+                                "agent_file_id": "f-1",
+                                "alert_on_download": True,
+                            }
+                        },
+                        "filemeta_id": None,
+                        "tagtype": {"name": "FileHosted"},
+                    },
+                    {
+                        "data": {
+                            "2026-12-14 15:54:53 Z": "a.bin was downloaded at 15:54:53"
+                        },
+                        "filemeta_id": 11,
+                        "tagtype": {"name": "FileDownloaded"},
+                    },
+                ]
+            }
+        return {
+            "filemeta": [
+                {
+                    "id": 11,
+                    "agent_file_id": "f-1",
+                    "filename_text": "YS5iaW4=",  # base64 от a.bin
+                    "chunk_size": 6,
+                }
+            ]
+        }
+
+    def checked(self, query: str, **variables: object) -> dict[str, object]:
+        self.calls.append((query, variables))
+        if "remove:true" in query:
+            self.placed.pop(variables["u"])
+        else:
+            self.placed[str(variables["u"])] = (20000, str(variables["f"]))
+        return {"status": "success", "error": ""}
+
+
+def host_args(*words: str) -> argparse.Namespace:
+    parser = cli.build_parser()
+    namespace = parser.parse_args(cli.split_globals(["host", *words], parser))
+    namespace.callback_host = ""
+    return namespace
+
+
+class SaveFileTests(unittest.TestCase):
+    filemeta: ClassVar[dict[str, object]] = {
+        "agent_file_id": "f-1",
+        "filename_text": "a.bin",
+    }
+
+    def test_missing_path_without_extension_is_a_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            missing = os.path.join(root, "pl")
+            saved = cli.save_file(_HostPanel(), self.filemeta, missing)
+            self.assertEqual(
+                (saved, os.path.isdir(missing)), (os.path.join(missing, "a.bin"), True)
+            )
+            self.assertEqual(os.listdir(missing), ["a.bin"])
+
+    def test_missing_path_with_extension_is_the_file(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            deep = os.path.join(root, "new", "pl.bin")
+            saved = cli.save_file(_HostPanel(), self.filemeta, deep)
+            self.assertEqual((saved, os.path.isfile(deep)), (deep, True))
+            self.assertEqual(os.listdir(os.path.join(root, "new")), ["pl.bin"])
+
+
+class HostAddTests(unittest.TestCase):
+    def test_file_is_waited_for_on_the_listener_and_described(self) -> None:
+        panel = _HostPanel()
+        panel.placed = {}
+        with tempfile.TemporaryDirectory() as root:
+            agent = os.path.join(root, "agent")
+            pathlib.Path(agent).write_bytes(b"agent")
+            namespace = host_args(
+                "add", "--profile", "http", "--file", agent, "--url", "upd/x"
+            )
+            checks: list[dict[str, tuple[int, str]]] = []
+            placed = panel.profile_config
+
+            def watching(name: str) -> dict[str, object]:
+                checks.append(dict(panel.placed))
+                return placed(name)
+
+            with (
+                mock.patch.object(cli, "HOST_WAIT", 1),
+                mock.patch.object(cli.time, "sleep", lambda seconds: None),
+                mock.patch.object(panel, "profile_config", watching),
+                mock.patch.object(cli, "served_now", lambda url, size: True),
+            ):
+                data = cli.cmd_host_add(panel, namespace)
+        url = "http://10.0.0.9:20000/upd/x"
+        self.assertEqual(
+            (data["path"], data["urls"], data["served"], data["agent_file_id"]),
+            ("/upd/x", [url], {url: True}, "f-new"),
+        )
+        self.assertEqual(data["sha256"], hashlib.sha256(b"agent").hexdigest())
+        self.assertEqual(checks, [{"/upd/x": (20000, "f-new")}])
+        mutation, variables = panel.calls[0]
+        self.assertIn("c2HostFile", mutation)
+        self.assertEqual((variables["f"], variables["u"]), ("f-new", "/upd/x"))
+
+    def test_payload_is_hosted_by_its_uuid_without_a_second_copy(self) -> None:
+        panel = _HostPanel()
+        panel.placed = {}
+        panel.one = lambda query, **variables: {"filemetum": {"agent_file_id": "f-1"}}  # type: ignore[method-assign]
+        namespace = host_args(
+            "add", "--profile", "http", "--payload", "u-1", "--url", "upd/u1"
+        )
+        with (
+            mock.patch.object(cli.time, "sleep", lambda seconds: None),
+            mock.patch.object(cli, "served_now", lambda url, size: True),
+        ):
+            data = cli.cmd_host_add(panel, namespace)
+        self.assertEqual((data["agent_file_id"], data["path"]), ("f-1", "/upd/u1"))
+        self.assertEqual(panel.calls[0][1]["f"], "f-1")
+        # размер и контрольная сумма — из панели: файла на диске нет
+        self.assertEqual(
+            (data["size"], data["sha256"]), (6, hashlib.sha256(b"binary").hexdigest())
+        )
+
+    def test_file_unknown_to_the_panel_is_explained(self) -> None:
+        panel = _HostPanel()
+
+        def refusing(query: str, **variables: object) -> dict[str, object]:
+            raise cli.ToolError(
+                "панель не выполнила операцию: {'status': 'error', 'error': 'sql: no rows in result set'}"
+            )
+
+        panel.checked = refusing  # type: ignore[method-assign]
+        namespace = host_args(
+            "add", "--profile", "http", "--file", "f-x", "--url", "upd/x"
+        )
+        with self.assertRaisesRegex(cli.ToolError, "--payload <uuid>"):
+            cli.cmd_host_add(panel, namespace)
+
+
+class HostListTests(unittest.TestCase):
+    def test_files_come_from_the_profile_with_facts_and_downloads(self) -> None:
+        self.assertEqual(
+            cli.cmd_host_list(_HostPanel(), host_args("list"))["files"],
+            [
+                {
+                    "profile": "http",
+                    "port": 20000,
+                    "path": "/upd/x",
+                    "url": "http://10.0.0.9:20000/upd/x",
+                    "agent_file_id": "f-1",
+                    "id": 11,
+                    "filename_text": "a.bin",
+                    "chunk_size": 6,
+                    "alert_on_download": True,
+                    "downloads": 1,
+                    "last_download": "a.bin was downloaded at 15:54:53",
+                }
+            ],
+        )
+
+    def test_one_profile_and_nothing_placed(self) -> None:
+        self.assertEqual(
+            cli.cmd_host_list(_HostPanel(), host_args("list", "--profile", "http"))[
+                "files"
+            ][0]["path"],
+            "/upd/x",
+        )
+        panel = _HostPanel()
+        panel.placed = {}
+        self.assertEqual(
+            cli.cmd_host_list(panel, host_args("list")),
+            {"host": "10.0.0.9", "files": []},
+        )
+
+    def test_profile_that_keeps_no_config_is_skipped_unless_named(self) -> None:
+        panel = _HostPanel()
+
+        def broken(name: str) -> dict[str, object]:
+            raise cli.ToolError(f"профиль «{name}» не отдал файл: no such file")
+
+        panel.profiles = lambda: [
+            {"id": 7, "name": "http"},
+            {"id": 8, "name": "builder"},
+        ]  # type: ignore[method-assign]
+        original = panel.profile_config
+        panel.profile_config = lambda name: (
+            broken(name) if name == "builder" else original(name)
+        )  # type: ignore[method-assign]
+        self.assertEqual(len(cli.cmd_host_list(panel, host_args("list"))["files"]), 1)
+        with self.assertRaisesRegex(cli.ToolError, "не отдал файл"):
+            cli.cmd_host_list(panel, host_args("list", "--profile", "builder"))
+
+
+class HostRemoveTests(unittest.TestCase):
+    def test_file_is_taken_from_the_profile_by_path_and_checked_to_be_gone(
+        self,
+    ) -> None:
+        panel = _HostPanel()
+        with (
+            mock.patch.object(cli.time, "sleep", lambda seconds: None),
+            mock.patch.object(cli, "answer_length", lambda url: None),
+        ):
+            data = cli.cmd_host_remove(
+                panel, host_args("remove", "--profile", "http", "--url", "upd/x")
+            )
+        self.assertEqual((data["path"], data["agent_file_id"]), ("/upd/x", "f-1"))
+        mutation, variables = panel.calls[0]
+        self.assertIn("remove:true", mutation)
+        # панель сверяет файл и путь с её меткой: путь — с первым слэшем
+        self.assertEqual((variables["f"], variables["u"]), ("f-1", "/upd/x"))
+        self.assertEqual(panel.placed, {})
+
+    def test_nothing_placed_is_refused_without_a_mutation(self) -> None:
+        panel = _HostPanel()
+        with self.assertRaisesRegex(cli.ToolError, "ничего не размещено"):
+            cli.cmd_host_remove(
+                panel, host_args("remove", "--profile", "http", "--url", "upd/y")
+            )
+        self.assertEqual(panel.calls, [])
+
+    def test_file_that_stays_served_is_an_error(self) -> None:
+        panel = _HostPanel()
+        panel.checked = lambda query, **variables: {"status": "success", "error": ""}  # type: ignore[method-assign]
+        with (
+            mock.patch.object(cli, "HOST_WAIT", 0),
+            self.assertRaisesRegex(cli.ToolError, "по-прежнему отдаётся"),
+        ):
+            cli.cmd_host_remove(
+                panel, host_args("remove", "--profile", "http", "--url", "upd/x")
+            )
 
 
 if __name__ == "__main__":
