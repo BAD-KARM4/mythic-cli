@@ -916,6 +916,195 @@ class HostRemoveTests(unittest.TestCase):
                 panel, host_args("remove", "--profile", "http", "--url", "upd/x")
             )
 
+def tool_args(*words: str) -> argparse.Namespace:
+    parser = cli.build_parser()
+    namespace = parser.parse_args(cli.split_globals(["tool", *words], parser))
+    namespace.callback_host = ""
+    return namespace
+
+
+class _ToolPanel:
+    """Панель с набором из трёх файлов (у одного файл удалён); задачи upload создаёт и не ждёт."""
+
+    host = "10.0.0.9"
+
+    def __init__(self) -> None:
+        self.tasks: list[tuple[int, str, object, list[tuple[str, str]] | None]] = []
+
+    def gql(self, query: str, **variables: object) -> dict[str, object]:
+        if "tag(where" in query:
+            return {
+                "tag": [
+                    {
+                        "id": 1,
+                        "filemeta_id": 11,
+                        "data": {
+                            "Windows/Rubeus.exe": {
+                                "agent_file_id": "f-rubeus",
+                                "size": 474112,
+                                "sha256": "ab" * 32,
+                            }
+                        },
+                    },
+                    {
+                        "id": 2,
+                        "filemeta_id": 12,
+                        "data": {
+                            "Windows/gone.exe": {
+                                "agent_file_id": "f-gone",
+                                "size": 1,
+                                "sha256": "cd" * 32,
+                            }
+                        },
+                    },
+                    {
+                        "id": 3,
+                        "filemeta_id": 13,
+                        "data": {
+                            "Linux/probe": {
+                                "agent_file_id": "f-probe",
+                                "size": 3,
+                                "sha256": "ef" * 32,
+                            }
+                        },
+                    },
+                ]
+            }
+        if "filemeta(where:{id" in query:
+            return {
+                "filemeta": [
+                    {"id": 11, "deleted": False},
+                    {"id": 12, "deleted": True},
+                    {"id": 13, "deleted": False},
+                ]
+            }
+        if "command(where" in query:
+            return {
+                "command": [
+                    {
+                        "commandparameters": [
+                            {
+                                "name": "file_id",
+                                "cli_name": None,
+                                "type": "File",
+                                "required": True,
+                                "default_value": None,
+                                "choices": None,
+                            },
+                            {
+                                "name": "remote_path",
+                                "cli_name": None,
+                                "type": "String",
+                                "required": True,
+                                "default_value": None,
+                                "choices": None,
+                            },
+                        ]
+                    }
+                ]
+            }
+        raise AssertionError(query)
+
+    def one(self, query: str, **variables: object) -> dict[str, object]:
+        return {"display_id": 5, "payload": {"payloadtype": {"name": "poseidon"}}}
+
+    def checked(self, query: str, **variables: object) -> dict[str, object]:
+        assert "createTask" in query, query
+        self.tasks.append(
+            (
+                variables["c"],
+                variables["cmd"],
+                json.loads(variables["params"]),
+                list(
+                    zip(
+                        variables["files"] or [],
+                        ["Rubeus.exe"] * len(variables["files"] or []),
+                    )
+                ),
+            )
+        )
+        return {"status": "success", "error": "", "id": 1, "display_id": 9}
+
+
+class ToolSetTests(unittest.TestCase):
+    def test_list_shows_live_files_with_their_paths(self) -> None:
+        data = cli.cmd_tool_list(_ToolPanel(), tool_args("list"))
+        self.assertEqual(
+            [
+                (item["path"], item["agent_file_id"], item["size"])
+                for item in data["tools"]
+            ],
+            [("Linux/probe", "f-probe", 3), ("Windows/Rubeus.exe", "f-rubeus", 474112)],
+        )
+        self.assertEqual(data["tools"][1]["sha256"], "ab" * 32)
+
+    def test_push_gives_the_beacon_an_upload_task_with_the_file_from_the_panel(
+        self,
+    ) -> None:
+        panel = _ToolPanel()
+        data = cli.cmd_tool_push(
+            panel,
+            tool_args(
+                "push", "5", "Windows/Rubeus.exe", "C:\\Temp\\r.exe", "--no-wait"
+            ),
+        )
+        self.assertEqual(
+            (data["tool"], data["remote"], data["id"]),
+            ("Windows/Rubeus.exe", "C:\\Temp\\r.exe", 9),
+        )
+        self.assertEqual(
+            panel.tasks,
+            [
+                (
+                    5,
+                    "upload",
+                    {"file_id": "f-rubeus", "remote_path": "C:\\Temp\\r.exe"},
+                    [("f-rubeus", "Rubeus.exe")],
+                )
+            ],
+        )
+
+    def test_unknown_path_names_what_is_in_the_set(self) -> None:
+        panel = _ToolPanel()
+        with self.assertRaisesRegex(
+            cli.ToolError,
+            "в наборе нет файла «Windows/nope.exe».*Linux/probe, Windows/Rubeus.exe",
+        ):
+            cli.cmd_tool_push(
+                panel, tool_args("push", "5", "Windows/nope.exe", "/tmp/n")
+            )
+        self.assertEqual(panel.tasks, [])
+
+    def test_host_places_the_file_under_its_name_by_default(self) -> None:
+        with mock.patch.object(
+            cli, "cmd_host_add", return_value={"served": {}}
+        ) as placed:
+            data = cli.cmd_tool_host(
+                _ToolPanel(), tool_args("host", "Windows/Rubeus.exe", "--alert")
+            )
+        namespace = placed.call_args.args[1]
+        self.assertEqual(
+            (namespace.file, namespace.url, namespace.alert, namespace.profile),
+            ("f-rubeus", "tools/Rubeus.exe", True, "http"),
+        )
+        self.assertEqual((data["tool"], data["served"]), ("Windows/Rubeus.exe", {}))
+
+    def test_host_takes_the_path_from_the_operator(self) -> None:
+        with mock.patch.object(
+            cli, "cmd_host_add", return_value={"served": {}}
+        ) as placed:
+            cli.cmd_tool_host(
+                _ToolPanel(),
+                tool_args(
+                    "host", "Linux/probe", "--url", "tools/p", "--profile", "websocket"
+                ),
+            )
+        namespace = placed.call_args.args[1]
+        self.assertEqual(
+            (namespace.file, namespace.url, namespace.profile),
+            ("f-probe", "tools/p", "websocket"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
