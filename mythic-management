@@ -1951,11 +1951,14 @@ def cmd_tool_unpack(panel: Panel | None, args: argparse.Namespace) -> dict[str, 
 
 
 def _await_panel(panel: Panel, seconds: float) -> None:
-    """Подождать панель: она поднимается позже пода и первые полминуты не отвечает на запросы."""
+    """Подождать панель: она поднимается позже пода, и первые полминуты отвечает на GraphQL
+    ошибкой или пустым ответом без данных; готова — когда вернула данные."""
     deadline = time.monotonic() + seconds
     while True:
         try:
-            panel.gql("{ __typename }")
+            answer = panel.gql("{ __typename }")
+            if not isinstance(answer, dict) or "__typename" not in answer:
+                raise ToolError("панель отвечает на запрос без данных")
             return
         except ToolError as error:
             if time.monotonic() > deadline:
@@ -1969,7 +1972,7 @@ def _tag_type(panel: Panel) -> int:
     found = panel.gql(
         "query($n:String!){ tagtype(where:{name:{_eq:$n}}) { id } }", n=TOOL_TAG
     )
-    if found["tagtype"]:
+    if found and found["tagtype"]:
         return int(found["tagtype"][0]["id"])
     # вставка строки отвечает объектом без status — не мутация с отчётом, checked здесь не годится
     made = panel.gql(
@@ -2015,9 +2018,24 @@ def cmd_tool_sync(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
     """Положить файлы каталога в панель проекта и пометить каждый путём внутри набора.
 
     Так образ набора инструментов при старте пода Mythic приносит набор в панель. Файлы, которые
-    уже в панели, не трогаются; сбой одного файла не мешает остальным.
+    уже в панели, не трогаются; сбой одного файла не мешает остальным. Пока панель поднимается
+    (она отвечает ошибкой или пустым ответом), попытка повторяется в пределах --wait с начала
+    команды: повтор безопасен — помеченное уже не загружается.
     """
-    _await_panel(panel, args.wait)
+    deadline = time.monotonic() + args.wait
+    while True:
+        try:
+            _await_panel(panel, max(1.0, deadline - time.monotonic()))
+            return _sync_once(panel, args)
+        except ToolError as error:
+            if time.monotonic() > deadline:
+                raise ToolError(
+                    f"набор не положен: панель не поднялась за {int(args.wait)} секунд ({error})"
+                ) from error
+            time.sleep(5)
+
+
+def _sync_once(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
     tagtype_id = _tag_type(panel)
     present = _present_paths(panel)
     loaded: list[str] = []
@@ -2074,7 +2092,6 @@ def cmd_tool_sync(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
         while True:
             time.sleep(3600)
     return data
-
 
 # ---- операция и операторы -------------------------------------------------------------------
 

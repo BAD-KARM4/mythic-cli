@@ -1119,12 +1119,16 @@ class _SyncPanel:
         self.tags: list[dict[str, object]] = []
         self.refuse: set[str] = set()
         self.silent = 0  # сколько запросов подряд панель ещё не отвечает
+        self.hollow = 0  # сколько запросов подряд панель отвечает без данных
 
     def gql(self, query: str, **variables: object) -> dict[str, object]:
         if "__typename" in query:
             if self.silent:
                 self.silent -= 1
                 raise cli.ToolError("панель ответила не JSON: 502")
+            if self.hollow:
+                self.hollow -= 1
+                return None  # 200 без данных и без ошибки — как панель в первые секунды
             return {"__typename": "query_root"}
         if "tagtype(where" in query:
             return {
@@ -1370,12 +1374,14 @@ class ToolSyncTests(unittest.TestCase):
             self.assertEqual((room / "ready").read_text(), "partial")
 
     def test_sync_waits_for_the_panel_to_answer(self) -> None:
+        # панель при старте отвечает ошибкой или пустым ответом без данных — обе не считаются готовностью
         with tempfile.TemporaryDirectory() as root:
             room = pathlib.Path(root)
             self._set(room)
             panel = _SyncPanel()
             panel.silent = 2
-            clock = iter(range(1000))
+            panel.hollow = 3
+            clock = iter(range(100000))
             with mock.patch.object(
                 cli,
                 "time",
@@ -1387,13 +1393,15 @@ class ToolSyncTests(unittest.TestCase):
                     panel, _tool_args("sync", root, "--wait", "30")
                 )
                 self.assertEqual(data["loaded"], ["Windows/Rubeus.exe"])
-                self.assertEqual(panel.silent, 0)
+                self.assertEqual((panel.silent, panel.hollow), (0, 0))
 
-                panel.silent = 1000
+                # пока панель не отдала данные, синхронизация повторяется; не дождались — честный отказ
+                panel.silent = 100000
                 with self.assertRaisesRegex(
-                    cli.ToolError, "панель не отвечает 30 секунд"
+                    cli.ToolError, "панель не поднялась за 30 секунд"
                 ):
                     cli.cmd_tool_sync(panel, _tool_args("sync", root, "--wait", "30"))
+                self.assertEqual(panel.uploads, ["Rubeus.exe"])
 
 
 if __name__ == "__main__":
