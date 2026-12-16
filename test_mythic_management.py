@@ -20,6 +20,8 @@ import tempfile
 import threading
 import types
 import unittest
+import zipfile
+from types import SimpleNamespace
 from typing import ClassVar
 from unittest import mock
 
@@ -1104,6 +1106,294 @@ class ToolSetTests(unittest.TestCase):
             (namespace.file, namespace.url, namespace.profile),
             ("f-probe", "tools/p", "websocket"),
         )
+
+
+class _SyncPanel:
+    """Панель для tool sync: помнит загрузки и метки, файлы набора по меткам."""
+
+    host = "10.0.0.9"
+
+    def __init__(self) -> None:
+        self.uploads: list[str] = []
+        self.tagtypes: list[dict[str, object]] = []
+        self.tags: list[dict[str, object]] = []
+        self.refuse: set[str] = set()
+        self.silent = 0  # сколько запросов подряд панель ещё не отвечает
+
+    def gql(self, query: str, **variables: object) -> dict[str, object]:
+        if "__typename" in query:
+            if self.silent:
+                self.silent -= 1
+                raise cli.ToolError("панель ответила не JSON: 502")
+            return {"__typename": "query_root"}
+        if "tagtype(where" in query:
+            return {
+                "tagtype": [
+                    item for item in self.tagtypes if item["name"] == variables["n"]
+                ]
+            }
+        if "insert_tagtype_one" in query:
+            made = {"id": 7, "name": variables["n"]}
+            self.tagtypes.append(made)
+            return {"insert_tagtype_one": made}
+        if "tag(where" in query:
+            return {"tag": [dict(tag) for tag in self.tags]}
+        if "filemeta(where:{id" in query:
+            return {
+                "filemeta": [
+                    {"id": number, "deleted": False} for number in variables["i"]
+                ]
+            }
+        if "filemeta(where" in query:
+            return {"filemeta": [{"id": int(variables["a"].removeprefix("file-"))}]}
+        if "createTag" in query:
+            tag = {
+                "id": len(self.tags) + 1,
+                "data": variables["d"],
+                "filemeta_id": variables["f"],
+                "source": variables["s"],
+            }
+            self.tags.append(tag)
+            return {"createTag": {"id": tag["id"], "status": "success"}}
+        raise AssertionError(query)
+
+    def checked(self, query: str, **variables: object) -> dict[str, object]:
+        # как панель: мутация обязана сообщить об успехе, иначе — ошибка
+        answer = next(iter(self.gql(query, **variables).values()))
+        if not isinstance(answer, dict) or answer.get("status") != "success":
+            raise cli.ToolError(f"панель не выполнила операцию: {answer}")
+        return answer
+
+    def upload(self, path: str) -> str:
+        name = pathlib.Path(path).name
+        if name in self.refuse:
+            raise cli.ToolError("панель не приняла файл: отказ")
+        self.uploads.append(name)
+        return f"file-{len(self.uploads)}"
+
+
+def _tool_args(*words: str) -> argparse.Namespace:
+    parser = cli.build_parser()
+    namespace = parser.parse_args(cli.split_globals(["tool", *words], parser))
+    namespace.callback_host = ""
+    return namespace
+
+
+def _packed(
+    files: dict[str, bytes], password: str | None = None, method: str = "ZipCrypto"
+) -> bytes:
+    """zip-архив с файлами; с паролем — только через 7z: стандартная библиотека лишь читает такие."""
+    with tempfile.TemporaryDirectory() as room:
+        for name, content in files.items():
+            place = pathlib.Path(room).joinpath(*name.split("/"))
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_bytes(content)
+        archive = pathlib.Path(room) / "packed.zip"
+        if password is None:
+            with zipfile.ZipFile(archive, "w") as plain:
+                for name in files:
+                    plain.write(pathlib.Path(room) / name, name)
+        else:
+            subprocess.run(  # 7z из PATH, свои аргументы
+                [
+                    "7z",
+                    "a",
+                    f"-p{password}",
+                    f"-mem={method}",
+                    "-tzip",
+                    "-y",
+                    "-bso0",
+                    "-bsp0",
+                    archive.name,
+                    *files.keys(),
+                ],
+                cwd=room,
+                check=True,
+                capture_output=True,
+            )
+        return archive.read_bytes()
+
+
+def _repository(tmp_path: pathlib.Path, members: dict[str, bytes]) -> pathlib.Path:
+    archive = tmp_path / "repository.zip"
+    archive.write_bytes(_packed(members))
+    return archive
+
+
+class ToolUnpackTests(unittest.TestCase):
+    def test_every_archive_becomes_a_file_named_without_zip(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            archive = _repository(
+                room,
+                {
+                    "bin-tools-main/README.md": b"# set",
+                    "bin-tools-main/Windows/probe.exe.zip": _packed(
+                        {"probe.exe": b"probe"}, "secret"
+                    ),
+                    "bin-tools-main/Linux/.gitkeep": b"",
+                },
+            )
+            data = cli.cmd_tool_unpack(
+                None,
+                _tool_args(
+                    "unpack",
+                    str(archive),
+                    str(room / "set"),
+                    "--archive-password",
+                    "secret",
+                ),
+            )
+
+            placed = room / "set" / "Windows" / "probe.exe"
+            self.assertEqual(
+                (data["unpacked"], data["skipped"]),
+                (["Windows/probe.exe"], ["README.md", "Linux/.gitkeep"]),
+            )
+            self.assertEqual(
+                (placed.read_bytes(), oct(placed.stat().st_mode & 0o777)),
+                (b"probe", "0o755"),
+            )
+            self.assertFalse((room / "set" / "bin-tools-main").exists())
+
+    def test_wrong_password_is_named(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            archive = _repository(
+                room, {"Windows/probe.zip": _packed({"probe": b"p"}, "secret")}
+            )
+            with self.assertRaisesRegex(cli.ToolError, "не открывается этим паролем"):
+                cli.cmd_tool_unpack(
+                    None,
+                    _tool_args(
+                        "unpack",
+                        str(archive),
+                        str(room / "set"),
+                        "--archive-password",
+                        "other",
+                    ),
+                )
+
+    def test_aes_archives_go_through_7z(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            archive = _repository(
+                room,
+                {"Windows/probe.zip.zip": _packed({"probe": b"p"}, "secret", "AES256")},
+            )
+            data = cli.cmd_tool_unpack(
+                None,
+                _tool_args(
+                    "unpack",
+                    str(archive),
+                    str(room / "set"),
+                    "--archive-password",
+                    "secret",
+                ),
+            )
+
+            self.assertEqual(
+                (room / "set" / "Windows" / "probe.zip").read_bytes(), b"p"
+            )
+            self.assertEqual(data["unpacked"], ["Windows/probe.zip"])
+
+
+class ToolSyncTests(unittest.TestCase):
+    def _set(self, root: pathlib.Path) -> None:
+        (root / "Windows" / ".git").mkdir(parents=True)
+        (root / "Windows" / ".git" / "config").write_bytes(b"[core]")
+        (root / "Windows" / "Rubeus.exe").write_bytes(b"rubeus")
+        (root / "README.md").write_bytes(b"# set")
+
+    def test_files_go_to_the_panel_tagged_with_their_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            self._set(room)
+            panel = _SyncPanel()
+
+            data = cli.cmd_tool_sync(
+                panel, _tool_args("sync", root, "--ready-file", str(room / "ready"))
+            )
+
+            self.assertEqual(
+                (data["loaded"], data["skipped"], data["failed"]),
+                (["Windows/Rubeus.exe"], [], []),
+            )
+            self.assertEqual(
+                panel.uploads, ["Rubeus.exe"]
+            )  # .git и README в набор не входят
+            self.assertEqual(
+                panel.tags[0]["data"],
+                {
+                    "Windows/Rubeus.exe": {
+                        "agent_file_id": "file-1",
+                        "size": 6,
+                        "sha256": hashlib.sha256(b"rubeus").hexdigest(),
+                    }
+                },
+            )
+            self.assertEqual((room / "ready").read_text(), "ready")
+
+    def test_what_the_panel_already_has_is_left_alone(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            self._set(room)
+            panel = _SyncPanel()
+            cli.cmd_tool_sync(panel, _tool_args("sync", root))
+
+            data = cli.cmd_tool_sync(panel, _tool_args("sync", root))
+
+            self.assertEqual(
+                (data["loaded"], data["skipped"]), ([], ["Windows/Rubeus.exe"])
+            )
+            self.assertEqual(panel.uploads, ["Rubeus.exe"])
+
+    def test_a_refused_file_is_reported_and_the_rest_is_loaded(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            self._set(room)
+            (room / "Windows" / "late.exe").write_bytes(b"late")
+            panel = _SyncPanel()
+            panel.refuse = {"Rubeus.exe"}
+
+            data = cli.cmd_tool_sync(
+                panel, _tool_args("sync", root, "--ready-file", str(room / "ready"))
+            )
+
+            self.assertEqual(
+                (data["loaded"], data["failed"]),
+                (
+                    ["Windows/late.exe"],
+                    ["Windows/Rubeus.exe: панель не приняла файл: отказ"],
+                ),
+            )
+            self.assertEqual((room / "ready").read_text(), "partial")
+
+    def test_sync_waits_for_the_panel_to_answer(self) -> None:
+        with tempfile.TemporaryDirectory() as root:
+            room = pathlib.Path(root)
+            self._set(room)
+            panel = _SyncPanel()
+            panel.silent = 2
+            clock = iter(range(1000))
+            with mock.patch.object(
+                cli,
+                "time",
+                SimpleNamespace(
+                    monotonic=lambda: next(clock), sleep=lambda seconds: None
+                ),
+            ):
+                data = cli.cmd_tool_sync(
+                    panel, _tool_args("sync", root, "--wait", "30")
+                )
+                self.assertEqual(data["loaded"], ["Windows/Rubeus.exe"])
+                self.assertEqual(panel.silent, 0)
+
+                panel.silent = 1000
+                with self.assertRaisesRegex(
+                    cli.ToolError, "панель не отвечает 30 секунд"
+                ):
+                    cli.cmd_tool_sync(panel, _tool_args("sync", root, "--wait", "30"))
 
 
 if __name__ == "__main__":

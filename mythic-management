@@ -60,6 +60,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import io
 import json
 import os
 import platform
@@ -77,7 +78,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections.abc import Callable
+import zipfile
+from collections.abc import Callable, Sequence
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 CREDENTIALS_ENV = "MYTHIC_MANAGEMENT_CONFIG"
@@ -1837,6 +1840,242 @@ def cmd_tool_host(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
     return {**cmd_host_add(panel, placed), "tool": tool["path"]}
 
 
+def set_files(directory: Path) -> list[Path]:
+    """Файлы набора в каталоге, по алфавиту: без описаний и служебных каталогов."""
+    return sorted(
+        path
+        for path in directory.rglob("*")
+        if path.is_file()
+        and not any(part.startswith(".") for part in path.relative_to(directory).parts)
+        and not path.name.lower().startswith("readme")
+    )
+
+
+def _is_service(name: str) -> bool:
+    """Описание или служебный каталог репозитория: в набор не входит."""
+    parts = PurePosixPath(name).parts
+    return any(part.startswith(".") for part in parts) or parts[-1].lower().startswith(
+        "readme"
+    )
+
+
+def _wrapper(names: Sequence[str]) -> str:
+    """Обёртка архива репозитория («bin-tools-main/»): одна на все записи, и в ней лежит файл."""
+    parts = [PurePosixPath(name).parts for name in names if name]
+    heads = {item[0] for item in parts}
+    if len(heads) != 1:
+        return ""
+    head = next(iter(heads))
+    has_file = any(len(item) == 2 for item in parts)
+    has_directory = any(len(item) >= 3 for item in parts)
+    return head + "/" if head not in ("..", ".") and has_file and has_directory else ""
+
+
+def _seven_zip(packed: bytes, password: str, label: str) -> list[tuple[str, bytes]]:
+    """Архив AES-256 стандартная библиотека не читает — распаковывает 7z, если он есть."""
+    if shutil.which("7z") is None:
+        raise ToolError(
+            f"«{label}» зашифрован AES-256: упакуйте классическим шифрованием (7z -tzip)"
+        )
+    with tempfile.TemporaryDirectory(prefix="mythic-management-unpack-") as room:
+        archive = Path(room) / "inner.zip"
+        archive.write_bytes(packed)
+        result = subprocess.run(  # 7z из PATH, свои аргументы
+            ["7z", "x", "-y", f"-p{password}", f"-o{Path(room) / 'out'}", str(archive)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        if result.returncode != 0:
+            raise ToolError(
+                f"«{label}» не распаковывается: {result.stderr.strip()[:200]}"
+            )
+        return [
+            (path.relative_to(Path(room) / "out").as_posix(), path.read_bytes())
+            for path in sorted((Path(room) / "out").rglob("*"))
+            if path.is_file()
+        ]
+
+
+def _unzip(packed: bytes, password: str, label: str) -> list[tuple[str, bytes]]:
+    """Файлы zip-архива с паролем: путь внутри → содержимое."""
+    try:
+        with zipfile.ZipFile(io.BytesIO(packed)) as archive:
+            members = [member for member in archive.infolist() if not member.is_dir()]
+            if any(member.compress_type == 99 for member in members):
+                raise NotImplementedError  # AES-256
+            return [
+                (member.filename, archive.read(member, pwd=password.encode()))
+                for member in members
+            ]
+    except NotImplementedError:
+        return _seven_zip(packed, password, label)
+    except RuntimeError as error:  # неверный пароль
+        raise ToolError(f"«{label}» не открывается этим паролем: {error}") from error
+    except zipfile.BadZipFile as error:
+        raise ToolError(f"«{label}» не является zip-архивом: {error}") from error
+
+
+def cmd_tool_unpack(panel: Panel | None, args: argparse.Namespace) -> dict[str, Any]:
+    """Архив репозитория набора — в каталог файлов: каждый zip с паролем становится файлом без .zip."""
+    root = Path(args.directory)
+    root.mkdir(parents=True, exist_ok=True)
+    unpacked: list[str] = []
+    skipped: list[str] = []
+    with zipfile.ZipFile(args.archive) as repository:
+        members = [member for member in repository.infolist() if not member.is_dir()]
+        prefix = _wrapper([member.filename for member in members])
+        for member in members:
+            name = member.filename.removeprefix(prefix)
+            parts = PurePosixPath(name).parts
+            if not name or ".." in parts or PurePosixPath(name).is_absolute():
+                raise ToolError(f"в архиве набора недопустимый путь: {member.filename}")
+            if not name.endswith(".zip") or _is_service(name):
+                skipped.append(name)
+                continue
+            target = root.joinpath(*parts[:-1], parts[-1].removesuffix(".zip"))
+            with repository.open(member) as source:
+                files = _unzip(source.read(), args.archive_password, name)
+            for inner, data in files:
+                place = (
+                    target
+                    if len(files) == 1
+                    else target.joinpath(*PurePosixPath(inner).parts)
+                )
+                place.parent.mkdir(parents=True, exist_ok=True)
+                place.write_bytes(data)
+                os.chmod(place, 0o755)
+            unpacked.append(target.relative_to(root).as_posix())
+    return {"directory": str(root), "unpacked": unpacked, "skipped": skipped}
+
+
+def _await_panel(panel: Panel, seconds: float) -> None:
+    """Подождать панель: она поднимается позже пода и первые полминуты не отвечает на запросы."""
+    deadline = time.monotonic() + seconds
+    while True:
+        try:
+            panel.gql("{ __typename }")
+            return
+        except ToolError as error:
+            if time.monotonic() > deadline:
+                raise ToolError(
+                    f"панель не отвечает {int(seconds)} секунд: {error}"
+                ) from error
+            time.sleep(3)
+
+
+def _tag_type(panel: Panel) -> int:
+    found = panel.gql(
+        "query($n:String!){ tagtype(where:{name:{_eq:$n}}) { id } }", n=TOOL_TAG
+    )
+    if found["tagtype"]:
+        return int(found["tagtype"][0]["id"])
+    # вставка строки отвечает объектом без status — не мутация с отчётом, checked здесь не годится
+    made = panel.gql(
+        "mutation($n:String!,$d:String!){ insert_tagtype_one(object:{name:$n, description:$d})"
+        " { id } }",
+        n=TOOL_TAG,
+        d="Набор инструментов платформы для доставки на захваченные узлы",
+    )
+    return int(made["insert_tagtype_one"]["id"])
+
+
+def _deleted_files(panel: Panel, ids: list[int]) -> set[int]:
+    if not ids:
+        return set()
+    rows = panel.gql(
+        "query($i:[Int!]){ filemeta(where:{id:{_in:$i}}) { id deleted } }", i=ids
+    )
+    return {int(row["id"]) for row in rows["filemeta"] if row.get("deleted")}
+
+
+def _present_paths(panel: Panel) -> set[str]:
+    """Пути набора, чьи файлы уже лежат в панели (метка есть, файл не удалён)."""
+    rows = panel.gql(
+        "query($n:String!){ tag(where:{tagtype:{name:{_eq:$n}}}) { id data filemeta_id } }",
+        n=TOOL_TAG,
+    )["tag"]
+    gone = _deleted_files(
+        panel, [int(row["filemeta_id"]) for row in rows if row.get("filemeta_id")]
+    )
+    present: set[str] = set()
+    for row in rows:
+        if row.get("filemeta_id") and int(row["filemeta_id"]) not in gone:
+            present.update(str(path) for path in (row.get("data") or {}))
+    return present
+
+
+def _digest(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def cmd_tool_sync(panel: Panel, args: argparse.Namespace) -> dict[str, Any]:
+    """Положить файлы каталога в панель проекта и пометить каждый путём внутри набора.
+
+    Так образ набора инструментов при старте пода Mythic приносит набор в панель. Файлы, которые
+    уже в панели, не трогаются; сбой одного файла не мешает остальным.
+    """
+    _await_panel(panel, args.wait)
+    tagtype_id = _tag_type(panel)
+    present = _present_paths(panel)
+    loaded: list[str] = []
+    skipped: list[str] = []
+    failed: list[str] = []
+    for path in set_files(Path(args.directory)):
+        relative = path.relative_to(args.directory).as_posix()
+        if relative in present:
+            skipped.append(relative)
+            continue
+        try:
+            agent_file_id = panel.upload(str(path))
+            meta = panel.gql(
+                "query($a:String!){ filemeta(where:{agent_file_id:{_eq:$a}}, limit:1) { id } }",
+                a=agent_file_id,
+            )["filemeta"]
+            if not meta:
+                raise ToolError("панель не нашла только что принятый файл")
+            panel.checked(
+                "mutation($t:Int!,$f:Int!,$s:String!,$d:jsonb!)"
+                '{ createTag(tagtype_id:$t, filemeta_id:$f, source:$s, url:"", data:$d)'
+                " { id status error } }",
+                t=tagtype_id,
+                f=int(meta[0]["id"]),
+                s="platform",
+                d={
+                    relative: {
+                        "agent_file_id": agent_file_id,
+                        "size": path.stat().st_size,
+                        "sha256": _digest(path),
+                    }
+                },
+            )
+        except ToolError as error:
+            failed.append(f"{relative}: {error}")
+        except OSError as error:
+            failed.append(f"{relative}: файл не читается ({type(error).__name__})")
+        else:
+            loaded.append(relative)
+    data = {
+        "directory": args.directory,
+        "loaded": loaded,
+        "skipped": skipped,
+        "failed": failed,
+    }
+    if args.ready_file:
+        Path(args.ready_file).write_text(
+            "ready" if not failed else "partial", encoding="ascii"
+        )
+        data["ready_file"] = args.ready_file
+    if args.sleep_forever:
+        # контейнер набора живёт, пока живёт под: отчёт — сразу, затем покой
+        emit("tool sync", data, None)
+        while True:
+            time.sleep(3600)
+    return data
+
+
 # ---- операция и операторы -------------------------------------------------------------------
 
 
@@ -3497,6 +3736,36 @@ def build_parser() -> argparse.ArgumentParser:
     )
     tool.add_argument("--profile", default="http", help="C2-профиль")
     tool.add_argument("--alert", action="store_true", help="сообщать при скачивании")
+    tool = leaf(
+        tool_set_branch,
+        "unpack",
+        "архив репозитория набора — в каталог: каждый zip с паролем становится файлом (панель не нужна)",
+        cmd_tool_unpack,
+    )
+    tool.set_defaults(offline=True)
+    tool.add_argument("archive", help="zip-архив репозитория набора")
+    tool.add_argument("directory", help="куда распаковать, например /opt/bin-tools")
+    tool.add_argument("--archive-password", required=True, help="пароль архивов набора")
+    tool = leaf(
+        tool_set_branch,
+        "sync",
+        "положить файлы каталога в панель и пометить путями набора (так работает образ набора)",
+        cmd_tool_sync,
+    )
+    tool.add_argument(
+        "directory", help="каталог с файлами набора, например /opt/bin-tools"
+    )
+    tool.add_argument(
+        "--wait", type=float, default=300.0, help="сколько секунд ждать панель"
+    )
+    tool.add_argument(
+        "--ready-file", help="создать файл, когда набор положен (проба готовности)"
+    )
+    tool.add_argument(
+        "--sleep-forever",
+        action="store_true",
+        help="после загрузки не завершаться (контейнер набора)",
+    )
     # ---- второй этап: управление
     # операция и операторы
     operation = branch("operation", "операция")
@@ -3934,7 +4203,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(split_globals(argv, parser))
     try:
-        panel = connect(args)
+        panel = None if getattr(args, "offline", False) else connect(args)
         data = args.handler(panel, args)
     except ToolError as error:
         return emit(f"{args.group} {args.action}", None, str(error))
